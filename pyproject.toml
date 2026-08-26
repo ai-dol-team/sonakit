@@ -19,6 +19,7 @@ dependencies = [
   "python-multipart>=0.0.20,<1",
   "qrcode[pil]>=8.2,<9",
   "regex>=2025.11,<2027",
+  "structlog>=25.5,<26",
   "uvicorn[standard]>=0.38,<1",
 ]
 

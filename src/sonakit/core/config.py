@@ -9,6 +9,11 @@ class Settings(BaseSettings):
 
     app_name: str = "SonaKit"
     app_version: str = "0.1.0"
+    service_name: str = Field(
+        default="sonakit",
+        pattern=r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$",
+        validation_alias="SERVICE_NAME",
+    )
     host: str = "0.0.0.0"
     port: int = 62793
     log_level: str = "INFO"

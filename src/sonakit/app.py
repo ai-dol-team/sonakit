@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from uuid import uuid4
+from time import perf_counter
 
+import structlog
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -16,9 +16,10 @@ from sonakit.capabilities import CAPABILITY_MODULES
 from sonakit.core.config import get_settings
 from sonakit.core.errors import CapabilityError
 from sonakit.core.logging import configure_logging
+from sonakit.core.observability import bind_request_context, serialize_exception
 
 settings = get_settings()
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 @asynccontextmanager
@@ -26,7 +27,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     for capability in CAPABILITY_MODULES:
         if capability.validate_runtime is not None:
             capability.validate_runtime()
-        logger.info("event=capability.ready capability=%s", capability.name)
+        logger.info("capability.ready", message="Capability is ready", capability=capability.name)
     yield
 
 
@@ -73,6 +74,7 @@ if settings.cors_origins:
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=[
+            "X-Request-ID",
             "Content-Disposition",
             "X-Image-Width",
             "X-Image-Height",
@@ -92,9 +94,37 @@ if settings.cors_origins:
 
 @app.middleware("http")
 async def request_context(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID") or uuid4().hex
-    request.state.request_id = request_id[:128]
+    requires_request_id = request.url.path.startswith("/api/v1/") and request.url.path not in {
+        "/api/v1/health",
+        "/api/v1/capabilities",
+    }
+    try:
+        context = bind_request_context(
+            request_id=request.headers.get("x-request-id"),
+            require_request_id=requires_request_id,
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "invalid_request_id", "detail": str(exc)},
+        )
+    request.state.request_id = context.request_id
+    started_at = perf_counter()
+    logger.info(
+        "http.server.started",
+        message="HTTP request started",
+        method=request.method,
+        path=request.url.path,
+    )
     response = await call_next(request)
+    logger.info(
+        "http.server.completed",
+        message="HTTP request completed",
+        method=request.method,
+        path=request.url.path,
+        http_status_code=response.status_code,
+        duration_ms=round((perf_counter() - started_at) * 1000),
+    )
     response.headers["X-Request-ID"] = request.state.request_id
     return response
 
@@ -102,11 +132,12 @@ async def request_context(request: Request, call_next):
 @app.exception_handler(CapabilityError)
 async def capability_error_handler(request: Request, exc: CapabilityError) -> JSONResponse:
     logger.warning(
-        "event=capability.failed code=%s status=%d path=%s request_id=%s",
-        exc.code,
-        exc.status_code,
-        request.url.path,
-        request.state.request_id,
+        "capability.failed",
+        message="Capability request failed",
+        error=serialize_exception(exc),
+        code=exc.code,
+        http_status_code=exc.status_code,
+        path=request.url.path,
     )
     return JSONResponse(
         status_code=exc.status_code,
@@ -141,10 +172,12 @@ async def http_error_handler(request: Request, exc: HTTPException) -> JSONRespon
 
 @app.exception_handler(Exception)
 async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    logger.exception(
-        "event=request.failed code=internal_error path=%s request_id=%s",
-        request.url.path,
-        request.state.request_id,
+    logger.error(
+        "request.failed",
+        message="Unhandled request failure",
+        error=serialize_exception(exc),
+        code="internal_error",
+        path=request.url.path,
         exc_info=exc,
     )
     return JSONResponse(

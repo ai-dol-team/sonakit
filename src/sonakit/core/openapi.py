@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 class ErrorResponse(BaseModel):
     code: str = Field(examples=["invalid_image"])
     detail: str | list[dict[str, Any]]
-    request_id: str = Field(examples=["d8d40b646b11434491d4bd66d81b55d5"])
+    request_id: str = Field(examples=["4bf92f35-77b3-4daa-b3ce-929d0e0e4736"])
 
 
 IMAGE_BINARY_CONTENT = {

@@ -7,6 +7,7 @@ services:
     ports:
       - "62793:62793"
     environment:
+      SERVICE_NAME: "sonakit"
       GUNICORN_WORKERS: "1"
       GUNICORN_TIMEOUT: "120"
     restart: unless-stopped

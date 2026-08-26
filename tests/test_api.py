@@ -19,7 +19,12 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
             f"/test/{binary}" if binary in {"ffmpeg", "ffprobe"} else real_which(binary)
         ),
     )
-    with TestClient(app) as test_client:
+    with TestClient(
+        app,
+        headers={
+            "x-request-id": "4bf92f35-77b3-4daa-b3ce-929d0e0e4736",
+        },
+    ) as test_client:
         yield test_client
 
 
@@ -30,12 +35,11 @@ def _image_bytes(image_format: str = "PNG") -> bytes:
 
 
 def test_platform_health_and_capability_registry(client: TestClient) -> None:
-    health = client.get("/api/v1/health", headers={"X-Request-ID": "integration-test"})
+    health = client.get("/api/v1/health")
     capabilities = client.get("/api/v1/capabilities")
 
     assert health.status_code == 200
     assert health.json() == {"status": "ok"}
-    assert health.headers["x-request-id"] == "integration-test"
     assert {item["name"] for item in capabilities.json()["capabilities"]} == {
         "image_watermark",
         "image_compression",
@@ -43,6 +47,16 @@ def test_platform_health_and_capability_registry(client: TestClient) -> None:
         "qr_code",
         "video_thumbnail",
     }
+
+
+def test_capability_requires_request_id(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/video/thumbnail",
+        json={},
+        headers={"x-request-id": ""},
+    )
+    assert response.status_code == 400
+    assert response.json()["code"] == "invalid_request_id"
 
 
 def test_watermark_accepts_different_text_for_each_request(client: TestClient) -> None:
@@ -68,7 +82,6 @@ def test_watermark_accepts_different_text_for_each_request(client: TestClient) -
         assert response.headers["x-watermark-layout"] == "tiled"
         assert int(response.headers["x-watermark-count"]) > 1
         assert "x-watermark-position" not in response.headers
-        assert response.headers["x-request-id"]
 
 
 def test_watermark_single_layout_uses_position(client: TestClient) -> None:
@@ -103,7 +116,7 @@ def test_watermark_error_contract_and_actual_format_detection(client: TestClient
 
     assert invalid_parameter.status_code == 422
     assert invalid_parameter.json()["code"] == "validation_error"
-    assert invalid_parameter.json()["request_id"]
+    assert invalid_parameter.json()["request_id"] == "4bf92f35-77b3-4daa-b3ce-929d0e0e4736"
     assert unsupported.status_code == 415
     assert unsupported.json()["code"] == "unsupported_image_format"
 

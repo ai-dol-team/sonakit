@@ -57,7 +57,7 @@ docker compose up --build
 - PNG 和 WebP 在能力允许时保留透明通道；输出 JPEG 时使用指定背景色铺底。
 - 每个 worker 默认最多同时处理 2 张图片，生产镜像默认启动 1 个 worker。
 
-所有失败响应均包含 `code`、`detail` 和 `request_id`。客户端可传入 `X-Request-ID`，服务会在响应中回传；未传时由服务生成。
+所有能力请求必须携带 UUID v4 格式的 `X-Request-ID`。服务仅使用该 ID 关联日志，`service_name` 由全局部署变量 `SERVICE_NAME`（默认 `sonakit`）提供，不从调用方请求头读取。失败响应包含 `code`、`detail` 和 `request_id`；调用 Sonakit 不需要 token。
 
 ## 图片水印
 
