@@ -5,6 +5,11 @@ ARG UV_VERSION=0.11.6
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 
+FROM python:${PYTHON_VERSION}-slim AS models
+
+COPY scripts/download_nudity_model.py /scripts/download_nudity_model.py
+RUN python /scripts/download_nudity_model.py --output /models/640m.onnx
+
 FROM python:${PYTHON_VERSION}-slim AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
@@ -34,9 +39,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project --no-binary-package pillow
 
 COPY src ./src
+COPY --from=models /models/640m.onnx ./src/sonakit/capabilities/image_nudity/assets/640m.onnx
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-editable --no-binary-package pillow
+
+# Verify that the installed application includes the default model for offline inference.
+RUN /app/.venv/bin/python -c "from importlib.resources import files; assert files('sonakit').joinpath('capabilities/image_nudity/assets/640m.onnx').is_file()"
 
 
 FROM python:${PYTHON_VERSION}-slim AS runtime
@@ -45,6 +54,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH=/app/.venv/bin:${PATH} \
     GUNICORN_WORKERS=1 \
+    SONAKIT_NUDITY_CONCURRENCY=1 \
     GUNICORN_TIMEOUT=120
 
 WORKDIR /app

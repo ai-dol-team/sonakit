@@ -18,3 +18,4 @@ dist/
 build/
 docker-compose*.yml
 main.py
+src/sonakit/capabilities/image_nudity/assets/*.onnx

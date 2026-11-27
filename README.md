@@ -7,6 +7,7 @@ SonaKit 是一个通用能力服务平台。项目采用 API First 和单点能�
 - 多语言动态文本图片水印
 - JPEG、PNG、WebP 图片压缩
 - JPEG、PNG、WebP 格式转换
+- 本地裸露部位检测与指定区域黑色遮挡
 - 二维码生成与识别
 - 远程视频 JPEG 封面抽帧
 
@@ -57,7 +58,7 @@ docker compose up --build
 - PNG 和 WebP 在能力允许时保留透明通道；输出 JPEG 时使用指定背景色铺底。
 - 每个 worker 默认最多同时处理 2 张图片，生产镜像默认启动 1 个 worker。
 
-所有能力请求必须携带 UUID v4 格式的 `X-Request-ID`。服务仅使用该 ID 关联日志，`service_name` 由全局部署变量 `SERVICE_NAME`（默认 `sonakit`）提供，不从调用方请求头读取。失败响应包含 `code`、`detail` 和 `request_id`；调用 Sonakit 不需要 token。
+所有能力请求必须携带 UUID v4 格式的 `X-Request-ID`。服务仅使用该 ID 关联日志，`service_name` 由全局部署变量 `SERVICE_NAME`（默认 `sonakit`）提供，不从调用方请求头读取。失败响应包含 `code`、`detail` 和 `request_id`；调用 Sonakit 不需要 token，适用于受信任的内部服务调用。
 
 ## 图片水印
 
@@ -91,6 +92,7 @@ docker compose up --build
 
 ```bash
 curl -X POST http://localhost:62793/api/v1/image/watermark \
+  -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
   -F 'file=@source.png' \
   -F 'text=免费试用' \
   -F 'font_weight=600' \
@@ -114,6 +116,7 @@ curl -X POST http://localhost:62793/api/v1/image/watermark \
 
 ```bash
 curl -X POST http://localhost:62793/api/v1/image/compress \
+  -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
   -F 'file=@source.webp' \
   -F 'quality=75' \
   --output compressed.webp
@@ -134,11 +137,123 @@ curl -X POST http://localhost:62793/api/v1/image/compress \
 
 ```bash
 curl -X POST http://localhost:62793/api/v1/image/convert \
+  -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
   -F 'file=@source.png' \
   -F 'target_format=webp' \
   -F 'quality=88' \
   --output converted.webp
 ```
+
+## 图片裸露部位检测与遮挡
+
+两个接口均使用 `multipart/form-data` 上传图片，并复用通用图片格式、上传大小和解码尺寸约束。模型在本地运行，图片不会发送到第三方推理服务。
+
+| 字段 | 必填 | 默认值 | 规则 |
+|---|---:|---|---|
+| `file` | 是 | - | JPEG、PNG 或静态 WebP |
+| `min_score` | 否 | `0.5` | `0.25`-`1.0`，只保留达到阈值的检测结果 |
+| `classes` | 否 | 依接口而定 | 可重复的类别字段，最多 18 项；支持值见下表 |
+
+NudeNet 上游后处理带有固定的 `0.25` 分数过滤，因此 API 不接受更低阈值。`score` 是单个检测区域的模型置信度，不代表整张图片违规的概率。服务不输出整图“安全/不安全”结论；调用方应结合类别、阈值和业务场景制定审核规则。当前接口处理静态图片，不直接处理视频。
+
+### 检测
+
+`POST /api/v1/image/nudity/detect` 返回 JSON。未传 `classes` 时返回所有类别中达到阈值的结果；传入时只保留指定类别。
+
+```bash
+curl --fail-with-body -X POST http://localhost:62793/api/v1/image/nudity/detect \
+  -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
+  -F 'file=@source.png' \
+  -F 'min_score=0.6' \
+  -F 'classes=FEMALE_BREAST_EXPOSED' \
+  -F 'classes=MALE_GENITALIA_EXPOSED'
+```
+
+响应结构示例：
+
+```json
+{
+  "width": 640,
+  "height": 360,
+  "count": 1,
+  "model": "640m",
+  "detections": [
+    {
+      "class": "FEMALE_BREAST_EXPOSED",
+      "score": 0.83,
+      "box": [120, 70, 60, 55]
+    }
+  ]
+}
+```
+
+`box` 为 `[x, y, width, height]`，单位为像素，原点在左上角。坐标和响应尺寸以应用 EXIF 方向修正后的图片为准，检测框裁剪到图片边界。没有符合条件的结果时仍返回 `200`，`count` 为 `0`，`detections` 为 `[]`；这不保证图片没有敏感内容。
+
+### 遮挡
+
+`POST /api/v1/image/nudity/censor` 将符合条件的检测框填充为黑色，直接返回与输入相同格式、相同视觉尺寸的图片。未传 `classes` 时，仅遮挡以下五个裸露类别：
+
+- `FEMALE_GENITALIA_EXPOSED`
+- `MALE_GENITALIA_EXPOSED`
+- `FEMALE_BREAST_EXPOSED`
+- `BUTTOCKS_EXPOSED`
+- `ANUS_EXPOSED`
+
+传入 `classes` 会替换默认列表，例如仅遮挡指定的两类：
+
+```bash
+curl --fail-with-body -X POST http://localhost:62793/api/v1/image/nudity/censor \
+  -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
+  -F 'file=@source.png' \
+  -F 'min_score=0.5' \
+  -F 'classes=FEMALE_BREAST_EXPOSED' \
+  -F 'classes=MALE_GENITALIA_EXPOSED' \
+  --output censored.png
+```
+
+响应头包含 `X-Image-Width`、`X-Image-Height` 和 `X-Censored-Count`（实际遮挡框数量）。PNG/WebP 保留遮挡区域外的透明度，遮挡区域填充为不透明黑色。所有输出均重新编码并移除输入元数据；JPEG/WebP 的重新编码可能改变遮挡区域外的像素。未检测到符合条件的区域时返回 `200` 和 `X-Censored-Count: 0`，仍执行规范化与重新编码，不保证与输入文件逐字节相同。
+
+支持的 18 个类别：
+
+| 部位 | 类别 |
+|---|---|
+| 生殖器 | `FEMALE_GENITALIA_COVERED`、`FEMALE_GENITALIA_EXPOSED`、`MALE_GENITALIA_EXPOSED` |
+| 胸部 | `FEMALE_BREAST_COVERED`、`FEMALE_BREAST_EXPOSED`、`MALE_BREAST_EXPOSED` |
+| 臀部 | `BUTTOCKS_COVERED`、`BUTTOCKS_EXPOSED` |
+| 肛门 | `ANUS_COVERED`、`ANUS_EXPOSED` |
+| 腹部 | `BELLY_COVERED`、`BELLY_EXPOSED` |
+| 腋下 | `ARMPITS_COVERED`、`ARMPITS_EXPOSED` |
+| 脚部 | `FEET_COVERED`、`FEET_EXPOSED` |
+| 人脸 | `FACE_FEMALE`、`FACE_MALE` |
+
+### 模型与部署
+
+固定依赖 `nudenet==3.4.2`，默认使用 `640m` ONNX 模型，以 `640×640` 输入进行 CPU 推理。`640m` 权重来自上游[官方模型发布](https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx)，由 `scripts/download_nudity_model.py` 在构建或本地准备阶段下载并校验，再随应用构建包打包。Docker 的独立 `models` 构建阶段自动调用该脚本，校验固定的文件大小与 SHA-256，再将权重复制进应用安装包。默认镜像已包含 `640m`，无需配置 volume 或绑定挂载；每次启动、重启容器都直接读取镜像内的模型，不会重复下载。模型构建层可复用 Docker 缓存，单独修改应用代码不会使未变更的模型层失效；清空缓存或使用 `--no-cache` 重新构建时仍需下载。NudeNet 依赖自带的 `320n` 不是本服务默认使用的模型。
+
+每个 worker 启动时加载并预热一次，加载或预热失败会阻止服务启动。模型检测在工作线程中执行，并受专用并发上限及通用图片并发上限控制；增加 Gunicorn worker 数量会分别增加模型副本和并发额度。`640m` 的模型规模和输入分辨率更大，实际延迟、内存及吞吐需要在部署机器上测试。
+
+本地启动前，先安装依赖并准备默认权重：
+
+```bash
+uv sync --python 3.11 --all-groups
+uv run python scripts/download_nudity_model.py
+```
+
+脚本下载到源码中的模型资源目录；本地 editable 安装可直接使用该文件。再次运行脚本时，已有模型通过大小与 SHA-256 校验后直接复用。模型文件不提交 Git，也不进入本地 Docker 构建上下文；镜像使用独立模型阶段生成的权重。模型未准备完成时不会在启动或请求阶段自动下载，而是启动失败。
+
+需要替换默认权重时，可通过 `SONAKIT_NUDITY_MODEL_PATH` 指向自行准备的模型，并让 `SONAKIT_NUDITY_INFERENCE_RESOLUTION` 与权重匹配（`640` 或 `320`）。例如挂载其他 640 模型：
+
+```bash
+docker run --rm -p 62793:62793 \
+  --mount type=bind,src=/absolute/path/to/640m.onnx,dst=/models/640m.onnx,readonly \
+  -e SONAKIT_NUDITY_MODEL_PATH=/models/640m.onnx \
+  -e SONAKIT_NUDITY_INFERENCE_RESOLUTION=640 \
+  sonakit:local
+```
+
+`SONAKIT_NUDITY_QUEUE_TIMEOUT_SECONDS` 只限制等待处理名额的时间，不中止已经开始的模型推理。等待超时返回 `503 / nudity_busy`；运行时不可用返回 `503 / nudity_unavailable`；推理异常返回 `503 / nudity_inference_failed`，不会伪装成空检测结果。
+
+上游仓库的 [`LICENSE`](https://github.com/notAI-tech/NudeNet/blob/v3/LICENSE) 和 `LICENSE.md` 为 AGPL-3.0 文本，但 [`setup.py`](https://github.com/notAI-tech/NudeNet/blob/v3/setup.py) 标注 MIT。对外提供服务或分发镜像前，需要确认上游代码与模型权重的适用许可；不能仅根据包元数据认定其为 MIT。
 
 ## 二维码生成
 
@@ -194,6 +309,7 @@ Python 内存。
 
 ```bash
 curl -X POST http://localhost:62793/api/v1/video/thumbnail \
+  -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
   -H 'Content-Type: application/json' \
   -d '{"video_url":"https://cdn.example.com/video.mp4","frame_selection_strategy":"random_cover"}' \
   --output preview.jpg
@@ -212,7 +328,7 @@ curl -X POST http://localhost:62793/api/v1/video/thumbnail \
 | `415` | 图片实际格式不支持 |
 | `422` | 表单或 JSON 参数类型、范围、枚举不合法 |
 | `502` | 远端视频无法探测、读取或解码 |
-| `503` | 必需的运行时能力不可用 |
+| `503` | 必需的运行时能力不可用、裸露检测处理名额等待超时或推理失败 |
 | `504` | 远端视频处理超时 |
 
 ## 配置
@@ -227,6 +343,10 @@ curl -X POST http://localhost:62793/api/v1/video/thumbnail \
 | `SONAKIT_MAX_IMAGE_PIXELS` | `40000000` |
 | `SONAKIT_MAX_IMAGE_DIMENSION` | `16384` |
 | `SONAKIT_IMAGE_CONCURRENCY` | `2` |
+| `SONAKIT_NUDITY_CONCURRENCY` | `1`，范围 `1`-`8` |
+| `SONAKIT_NUDITY_QUEUE_TIMEOUT_SECONDS` | `5`，范围 `0.1`-`60`，仅等待处理名额 |
+| `SONAKIT_NUDITY_MODEL_PATH` | 未设置，使用应用包内 `640m` 模型 |
+| `SONAKIT_NUDITY_INFERENCE_RESOLUTION` | `640`；自定义模型可选 `320`，须与权重匹配 |
 | `SONAKIT_VIDEO_THUMBNAIL_CONCURRENCY` | `2` |
 | `SONAKIT_VIDEO_THUMBNAIL_MAX_DURATION_SECONDS` | `1800` |
 | `SONAKIT_VIDEO_THUMBNAIL_MAX_OUTPUT_WIDTH` | `1080` |
@@ -244,6 +364,7 @@ LDFLAGS='-L/opt/homebrew/opt/libraqm/lib' \
 CPPFLAGS='-I/opt/homebrew/opt/libraqm/include' \
 PKG_CONFIG_PATH='/opt/homebrew/opt/libraqm/lib/pkgconfig:/opt/homebrew/lib/pkgconfig' \
 uv pip install --reinstall --no-binary pillow pillow==12.3.0
+uv run python scripts/download_nudity_model.py
 uv run ruff check .
 uv run pytest
 ```

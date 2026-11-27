@@ -54,6 +54,10 @@ app = FastAPI(
             "description": "Convert JPEG, PNG, and WebP images between supported formats.",
         },
         {
+            "name": "Image Nudity",
+            "description": "Detect body regions and black out selected categories locally.",
+        },
+        {
             "name": "QR Code",
             "description": "Generate PNG QR codes and recognize QR codes in images.",
         },
@@ -78,6 +82,7 @@ if settings.cors_origins:
             "Content-Disposition",
             "X-Image-Width",
             "X-Image-Height",
+            "X-Censored-Count",
             "X-Watermark-Font-Size",
             "X-Watermark-Layout",
             "X-Watermark-Count",

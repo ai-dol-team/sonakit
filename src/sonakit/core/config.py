@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -22,6 +23,10 @@ class Settings(BaseSettings):
     max_image_pixels: int = 40_000_000
     max_image_dimension: int = 16_384
     image_concurrency: int = 2
+    nudity_concurrency: int = Field(default=1, ge=1, le=8)
+    nudity_queue_timeout_seconds: float = Field(default=5.0, ge=0.1, le=60.0)
+    nudity_model_path: str | None = Field(default=None, min_length=1)
+    nudity_inference_resolution: Literal[320, 640] = 640
     video_thumbnail_concurrency: int = Field(default=2, ge=1, le=32)
     video_thumbnail_max_duration_seconds: int = Field(default=1_800, ge=1, le=86_400)
     video_thumbnail_max_random_window_seconds: float = Field(default=3.0, ge=0.1, le=60.0)

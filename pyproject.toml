@@ -12,6 +12,7 @@ dependencies = [
   "fastapi>=0.123,<1",
   "fonttools>=4.63,<5",
   "gunicorn>=24,<25",
+  "nudenet==3.4.2",
   "numpy>=2.3,<3",
   "opencv-python-headless>=4.13,<5",
   "pillow>=12,<13",
@@ -32,6 +33,9 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sonakit"]
+
+[tool.hatch.build]
+artifacts = ["src/sonakit/capabilities/image_nudity/assets/640m.onnx"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -5,19 +5,23 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from sonakit.app import app
+from sonakit.capabilities.image_nudity import service as nudity_service
 from sonakit.capabilities.video_thumbnail import service as video_thumbnail_service
 from sonakit.core.config import get_settings
 
 
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    class EmptyDetector:
+        def detect(self, image):
+            return []
+
+    monkeypatch.setattr(nudity_service, "_get_detector", lambda: EmptyDetector())
     real_which = video_thumbnail_service.shutil.which
     monkeypatch.setattr(
         video_thumbnail_service.shutil,
         "which",
-        lambda binary: (
-            f"/test/{binary}" if binary in {"ffmpeg", "ffprobe"} else real_which(binary)
-        ),
+        lambda binary: f"/test/{binary}" if binary in {"ffmpeg", "ffprobe"} else real_which(binary),
     )
     with TestClient(
         app,
@@ -44,6 +48,7 @@ def test_platform_health_and_capability_registry(client: TestClient) -> None:
         "image_watermark",
         "image_compression",
         "image_conversion",
+        "image_nudity",
         "qr_code",
         "video_thumbnail",
     }
@@ -153,15 +158,15 @@ def test_openapi_contains_all_public_endpoints(client: TestClient) -> None:
         "/api/v1/image/watermark",
         "/api/v1/image/compress",
         "/api/v1/image/convert",
+        "/api/v1/image/nudity/detect",
+        "/api/v1/image/nudity/censor",
         "/api/v1/qrcode/generate",
         "/api/v1/qrcode/recognize",
         "/api/v1/video/thumbnail",
     }
 
     watermark_operation = openapi.json()["paths"]["/api/v1/image/watermark"]["post"]
-    request_schema = watermark_operation["requestBody"]["content"]["multipart/form-data"][
-        "schema"
-    ]
+    request_schema = watermark_operation["requestBody"]["content"]["multipart/form-data"]["schema"]
     component_name = request_schema["$ref"].rsplit("/", 1)[-1]
     properties = openapi.json()["components"]["schemas"][component_name]["properties"]
     assert properties["layout"]["default"] == "tiled"
@@ -172,3 +177,29 @@ def test_openapi_contains_all_public_endpoints(client: TestClient) -> None:
     assert properties["rotation_degrees"]["default"] == -28
     assert properties["tile_width"]["default"] == 150
     assert properties["tile_height"]["default"] == 81
+
+
+def test_nudity_endpoints_require_request_id(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/image/nudity/detect",
+        files={"file": ("source.png", _image_bytes(), "image/png")},
+        headers={"x-request-id": ""},
+    )
+    assert response.status_code == 400
+    assert response.json()["code"] == "invalid_request_id"
+
+
+def test_nudity_openapi_documents_json_and_binary_contracts(client: TestClient) -> None:
+    schema = client.get("/openapi.json").json()
+    paths = schema["paths"]
+    detect = paths["/api/v1/image/nudity/detect"]["post"]
+    censor = paths["/api/v1/image/nudity/censor"]["post"]
+    assert "application/json" in detect["responses"]["200"]["content"]
+    assert set(censor["responses"]["200"]["content"]) == {"image/png", "image/jpeg", "image/webp"}
+    for operation in (detect, censor):
+        assert "503" in operation["responses"]
+        ref = operation["requestBody"]["content"]["multipart/form-data"]["schema"]["$ref"]
+        properties = schema["components"]["schemas"][ref.rsplit("/", 1)[-1]]["properties"]
+        assert properties["min_score"]["minimum"] == 0.25
+        assert properties["min_score"]["maximum"] == 1
+        assert properties["min_score"]["default"] == 0.5
