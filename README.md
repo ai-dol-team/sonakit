@@ -52,7 +52,7 @@ docker compose up --build
 
 - 按文件实际内容识别格式，不信任扩展名或 `Content-Type`。
 - 输入仅支持 JPEG、PNG 和静态 WebP。
-- 上传文件最大 10 MiB，解码后最大 4000 万像素，单边最大 16384px。
+- 上传文件最大 20 MiB，解码后最大 4000 万像素，单边最大 16384px。
 - 自动应用 EXIF Orientation，保留视觉方向和尺寸，不裁剪、不缩放。
 - ICC profile 转换到 sRGB；输出移除 EXIF、GPS、注释和其他输入元数据。
 - PNG 和 WebP 在能力允许时保留透明通道；输出 JPEG 时使用指定背景色铺底。
@@ -339,7 +339,7 @@ curl -X POST http://localhost:62793/api/v1/video/thumbnail \
 |---|---:|
 | `SONAKIT_PORT` | `62793` |
 | `SONAKIT_LOG_LEVEL` | `INFO` |
-| `SONAKIT_MAX_UPLOAD_BYTES` | `10485760` |
+| `SONAKIT_MAX_UPLOAD_BYTES` | `20971520` |
 | `SONAKIT_MAX_IMAGE_PIXELS` | `40000000` |
 | `SONAKIT_MAX_IMAGE_DIMENSION` | `16384` |
 | `SONAKIT_IMAGE_CONCURRENCY` | `2` |

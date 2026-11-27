@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     port: int = 62793
     log_level: str = "INFO"
     cors_origins: list[str] = Field(default_factory=list)
-    max_upload_bytes: int = 10 * 1024 * 1024
+    max_upload_bytes: int = 20 * 1024 * 1024
     max_image_pixels: int = 40_000_000
     max_image_dimension: int = 16_384
     image_concurrency: int = 2
