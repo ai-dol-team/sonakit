@@ -1,33 +1,24 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from pathlib import Path
 from time import monotonic
 
 import numpy as np
+import structlog
+from PIL import Image
 
 from sonakit.core.config import get_settings
 from sonakit.core.errors import CapabilityError
-from sonakit.media.images import (
-    decode_image,
-    ensure_upload_size,
-    flatten_alpha,
-    image_processing_semaphore,
-)
+from sonakit.media.images import AGE_PHOTO_FORMATS, PreparedImage, decode_image, flatten_alpha
 
-from .models import AgeDetectionResponse, AgeFace, AgeReason, AgeStatus
-from .provider import ASSETS, MODEL_VERSION, LocalAgeProvider, quality_reasons
+from .models import DEFAULT_POLICY, AgeDetectionResponse, AgeFace, AgePolicy, AgeReason, AgeStatus
+from .provider import ASSETS, MODEL_VERSION, FaceScan, LocalAgeProvider, quality_reasons
 
 _settings = get_settings()
 _provider: LocalAgeProvider | None = None
 _provider_lock = threading.Lock()
-age_processing_semaphore = threading.BoundedSemaphore(_settings.age_concurrency)
-age_admission_deadline: ContextVar[float | None] = ContextVar(
-    "age_admission_deadline", default=None
-)
+logger = structlog.get_logger(__name__)
 POLICY_VERSION = "mivolo-v2-face-only-heuristic-v1-minor16-adult25-quality64"
 
 
@@ -50,106 +41,116 @@ def validate_runtime() -> None:
         ) from exc
 
 
-@contextmanager
-def _processing_slot() -> Iterator[None]:
-    deadline = age_admission_deadline.get()
-    if deadline is None:
-        deadline = monotonic() + _settings.age_queue_timeout_seconds
-    if not age_processing_semaphore.acquire(timeout=max(0.0, deadline - monotonic())):
-        raise CapabilityError("age_busy", "Age inference capacity is busy. Retry later.", 503)
-    try:
-        if not image_processing_semaphore.acquire(timeout=max(0.0, deadline - monotonic())):
-            raise CapabilityError(
-                "age_busy", "Image processing capacity is busy. Retry later.", 503
-            )
-        try:
-            yield
-        finally:
-            image_processing_semaphore.release()
-    finally:
-        age_processing_semaphore.release()
-
-
-def classify(age: float) -> tuple[AgeStatus, AgeReason]:
+def classify(age: float, policy: AgePolicy = DEFAULT_POLICY) -> tuple[AgeStatus, AgeReason]:
     # MiVOLO v2 regresses one age. It supplies no age probability or confidence interval.
     if not np.isfinite(age) or not 0 <= age <= 122:
         raise ValueError("Invalid MiVOLO v2 age estimate")
-    if age < 16:
+    if age < policy.minor_below:
         return AgeStatus.MINOR_SUSPECTED, AgeReason.MINOR
-    if age >= 25:
+    if age >= policy.adult_from:
         return AgeStatus.NO_MINOR_DETECTED, AgeReason.ADULT
     return AgeStatus.UNKNOWN, AgeReason.BORDERLINE
 
 
-def detect_image(data: bytes) -> AgeDetectionResponse:
-    ensure_upload_size(data)
-    with _processing_slot():
-        decoded = decode_image(data)
-        rgb = np.asarray(flatten_alpha(decoded.image, "#FFFFFF"))
+def detect_image(
+    data: bytes | PreparedImage, *, policy: AgePolicy = DEFAULT_POLICY
+) -> AgeDetectionResponse:
+    started = monotonic()
+    deadline = started + _settings.age_processing_timeout_seconds
+    try:
+        decoded = decode_image(data, allowed=AGE_PHOTO_FORMATS)
+    except MemoryError:
+        raise CapabilityError("age_busy", "Insufficient memory to decode the photo.", 503) from None
+    logger.info(
+        "age.image.decoded",
+        source_format=decoded.source_format,
+        duration_ms=round((monotonic() - started) * 1000),
+    )
+    rgb = None
+    if monotonic() < deadline:
+        try:
+            rgb_image = (
+                flatten_alpha(decoded.image, "#FFFFFF") if decoded.had_alpha else decoded.image
+            )
+            if rgb_image.mode.startswith("I;16"):
+                # Pillow clips 16-bit grayscale values above 255 in its generic RGB conversion.
+                samples = np.asarray(rgb_image, dtype=np.uint32)
+                rgb_image = Image.fromarray(((samples + 128) // 257).astype(np.uint8))
+            rgb = np.asarray(rgb_image.convert("RGB") if rgb_image.mode != "RGB" else rgb_image)
+        except MemoryError:
+            raise CapabilityError(
+                "age_busy", "Insufficient memory to normalize the photo.", 503
+            ) from None
+    provider = None
+    if monotonic() < deadline:
         try:
             provider = _get_provider()
         except Exception:
-            # Do not propagate backend messages into request logs or return empty detections.
             raise CapabilityError(
                 "age_unavailable", "Local age models are unavailable.", 503
             ) from None
-        deadline = monotonic() + _settings.age_processing_timeout_seconds
-        try:
+    try:
+        scan = FaceScan([], [AgeReason.TIME_LIMIT])
+        if provider is not None and rgb is not None and monotonic() < deadline:
             scan = provider.scan(
                 rgb,
                 max_faces=_settings.age_max_faces,
                 max_tiles=_settings.age_max_tiles,
                 deadline=deadline,
             )
-            reasons = list(scan.reasons)
-            faces = []
-            for face in scan.faces:
-                issues = quality_reasons(rgb, face)
-                result = AgeFace(
-                    box=face.box,
-                    detection_score=face.score,
-                    status=AgeStatus.UNKNOWN,
-                    reasons=issues,
-                )
+        reasons = list(scan.reasons)
+        if monotonic() >= deadline:
+            reasons.append(AgeReason.TIME_LIMIT)
+        faces = []
+        for face in scan.faces:
+            issues = (
+                quality_reasons(rgb, face, policy)
+                if rgb is not None and monotonic() < deadline
+                else []
+            )
+            result = AgeFace(
+                box=face.box,
+                detection_score=face.score,
+                status=AgeStatus.UNKNOWN,
+                reasons=issues,
+            )
+            if monotonic() >= deadline:
+                reasons.append(AgeReason.TIME_LIMIT)
+                result.reasons.append(AgeReason.TIME_LIMIT)
+            elif not issues and provider is not None and rgb is not None:
+                age = provider.estimate(rgb, face)
                 if monotonic() >= deadline:
                     reasons.append(AgeReason.TIME_LIMIT)
-                    result.reasons.append(AgeReason.TIME_LIMIT)
-                elif not issues:
-                    age = provider.estimate(rgb, face)
-                    if monotonic() >= deadline:
-                        reasons.append(AgeReason.TIME_LIMIT)
-                        result.reasons = [AgeReason.TIME_LIMIT]
-                    else:
-                        status, reason = classify(age)
-                        result = AgeFace(
-                            box=face.box,
-                            detection_score=face.score,
-                            status=status,
-                            reasons=[reason],
-                            estimated_age=round(age, 2),
-                        )
-                faces.append(result)
-        except Exception:
-            raise CapabilityError(
-                "age_inference_failed", "Local age inference failed.", 503
-            ) from None
-        complete = not reasons
-        if not faces:
-            reasons.append(AgeReason.NO_FACE)
-        if any(face.status == AgeStatus.MINOR_SUSPECTED for face in faces):
-            status = AgeStatus.MINOR_SUSPECTED
-        elif not faces or not complete or any(face.status == AgeStatus.UNKNOWN for face in faces):
-            status = AgeStatus.UNKNOWN
-        else:
-            status = AgeStatus.NO_MINOR_DETECTED
-        return AgeDetectionResponse(
-            width=decoded.image.width,
-            height=decoded.image.height,
-            status=status,
-            face_count=len(faces),
-            analysis_complete=complete,
-            reasons=list(dict.fromkeys(reasons)),
-            faces=faces,
-            model_version=MODEL_VERSION,
-            policy_version=POLICY_VERSION,
-        )
+                    result.reasons = [AgeReason.TIME_LIMIT]
+                else:
+                    status, reason = classify(age, policy)
+                    result = AgeFace(
+                        box=face.box,
+                        detection_score=face.score,
+                        status=status,
+                        reasons=[reason],
+                        estimated_age=round(age, 2),
+                    )
+            faces.append(result)
+    except Exception:
+        raise CapabilityError("age_inference_failed", "Local age inference failed.", 503) from None
+    complete = not reasons
+    if not faces:
+        reasons.append(AgeReason.NO_FACE)
+    if any(face.status == AgeStatus.MINOR_SUSPECTED for face in faces):
+        status = AgeStatus.MINOR_SUSPECTED
+    elif not faces or not complete or any(face.status == AgeStatus.UNKNOWN for face in faces):
+        status = AgeStatus.UNKNOWN
+    else:
+        status = AgeStatus.NO_MINOR_DETECTED
+    return AgeDetectionResponse(
+        width=decoded.image.width,
+        height=decoded.image.height,
+        status=status,
+        face_count=len(faces),
+        analysis_complete=complete,
+        reasons=list(dict.fromkeys(reasons)),
+        faces=faces,
+        model_version=MODEL_VERSION,
+        policy_version=POLICY_VERSION,
+    )

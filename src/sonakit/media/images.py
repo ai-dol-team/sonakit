@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import io
 import threading
-import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 
 from PIL import Image, ImageCms, ImageOps, UnidentifiedImageError
+from pillow_heif import HeifImage
 
 from sonakit.core.config import get_settings
 from sonakit.core.errors import (
@@ -15,11 +17,14 @@ from sonakit.core.errors import (
     UnsupportedImageFormatError,
 )
 
+from .heif import decode_primary, is_heif, open_primary
+
 
 class ImageFormat(StrEnum):
     JPEG = "JPEG"
     PNG = "PNG"
     WEBP = "WEBP"
+    HEIF = "HEIF"
 
     @property
     def media_type(self) -> str:
@@ -27,13 +32,12 @@ class ImageFormat(StrEnum):
             ImageFormat.JPEG: "image/jpeg",
             ImageFormat.PNG: "image/png",
             ImageFormat.WEBP: "image/webp",
+            ImageFormat.HEIF: "image/heif",
         }[self]
 
     @property
     def extension(self) -> str:
-        return {ImageFormat.JPEG: "jpg", ImageFormat.PNG: "png", ImageFormat.WEBP: "webp"}[
-            self
-        ]
+        return {ImageFormat.JPEG: "jpg", ImageFormat.PNG: "png", ImageFormat.WEBP: "webp"}[self]
 
 
 @dataclass(slots=True)
@@ -55,60 +59,142 @@ def ensure_upload_size(data: bytes) -> None:
         )
 
 
-def decode_image(data: bytes) -> DecodedImage:
+PHOTO_FORMATS = frozenset({ImageFormat.JPEG, ImageFormat.PNG, ImageFormat.WEBP})
+AGE_PHOTO_FORMATS = PHOTO_FORMATS | {ImageFormat.HEIF}
+
+
+def _unsupported(allowed: frozenset[ImageFormat]) -> UnsupportedImageFormatError:
+    if ImageFormat.HEIF in allowed:
+        return UnsupportedImageFormatError(
+            "Upload a static JPEG, PNG, WebP, or supported HEIC/HEIF photo. "
+            "Export a Live Photo key still, or export ProRAW/DNG and other formats as JPEG."
+        )
+    return UnsupportedImageFormatError()
+
+
+def _validate_dimensions(size: tuple[int, int]) -> None:
+    width, height = size
+    if width <= 0 or height <= 0:
+        raise InvalidImageError("The image dimensions are invalid.")
+    if width > _settings.max_image_dimension or height > _settings.max_image_dimension:
+        raise ImageTooLargeError(
+            f"An image side exceeds {_settings.max_image_dimension}px. Resize the photo."
+        )
+    pixels = width * height
+    if pixels > _settings.max_image_pixels:
+        raise ImageTooLargeError(
+            f"The photo exceeds {_settings.max_image_pixels:,} pixels. "
+            "Resize or export at lower resolution."
+        )
+    if Image.MAX_IMAGE_PIXELS is not None and pixels > Image.MAX_IMAGE_PIXELS:
+        raise ImageTooLargeError("The image dimensions exceed the decoder limit. Resize the photo.")
+
+
+@contextmanager
+def _image_errors() -> Iterator[None]:
+    try:
+        yield
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise ImageTooLargeError(
+            "The image dimensions exceed the decoder limit. Resize the photo."
+        ) from exc
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+        raise InvalidImageError() from exc
+
+
+@dataclass(slots=True)
+class PreparedImage:
+    source: Image.Image | HeifImage | None
+    source_format: ImageFormat
+    size: tuple[int, int]
+
+    @property
+    def pixels(self) -> int:
+        return self.size[0] * self.size[1]
+
+    @property
+    def needs_extra_decode_memory(self) -> bool:
+        if isinstance(self.source, HeifImage):
+            return self.source.has_alpha or self.source.info["bit_depth"] > 8
+        if isinstance(self.source, Image.Image):
+            return (
+                "A" in self.source.getbands()
+                or "transparency" in self.source.info
+                or self.source.mode.startswith("I;16")
+            )
+        return False
+
+    def close(self) -> None:
+        if isinstance(self.source, Image.Image):
+            self.source.close()
+        self.source = None
+
+    def decode(self) -> DecodedImage:
+        with _image_errors():
+            source = self.source
+            if isinstance(source, HeifImage):
+                oriented = decode_primary(source)
+                _validate_dimensions(oriented.size)
+                if oriented.size != self.size:
+                    raise InvalidImageError(
+                        "Decoded HEIF dimensions do not match its primary item."
+                    )
+            elif isinstance(source, Image.Image):
+                source.load()
+                oriented = ImageOps.exif_transpose(source)
+            else:
+                raise RuntimeError("Image input is closed.")
+            had_alpha = "A" in oriented.getbands() or "transparency" in oriented.info
+            normalized = _convert_to_srgb(oriented, preserve_alpha=had_alpha)
+            normalized.load()
+            normalized.info.clear()
+            return DecodedImage(normalized, self.source_format, had_alpha)
+
+
+def prepare_image(data: bytes, *, allowed: frozenset[ImageFormat] = PHOTO_FORMATS) -> PreparedImage:
+    """Read container metadata and retain the primary image for one later pixel decode."""
     ensure_upload_size(data)
     if not data:
         raise InvalidImageError("The uploaded file is empty.")
+    with _image_errors():
+        if is_heif(data):
+            if ImageFormat.HEIF not in allowed:
+                raise _unsupported(allowed)
+            primary = open_primary(data)
+            _validate_dimensions(primary.size)
+            return PreparedImage(primary, ImageFormat.HEIF, primary.size)
+        # Recognize an exported still separately from a Live Photo video or other ISO BMFF media.
+        if data[4:8] == b"ftyp" and ImageFormat.HEIF in allowed:
+            raise _unsupported(allowed)
 
+        source = Image.open(io.BytesIO(data))
+        try:
+            if source.format not in allowed:
+                raise _unsupported(allowed)
+            _validate_dimensions(source.size)
+            if getattr(source, "n_frames", 1) != 1:
+                raise InvalidImageError("Upload one static photo. Export a single still frame.")
+            return PreparedImage(source, ImageFormat(source.format), source.size)
+        except BaseException:
+            source.close()
+            raise
+
+
+def decode_image(
+    data: bytes | PreparedImage, *, allowed: frozenset[ImageFormat] = PHOTO_FORMATS
+) -> DecodedImage:
+    prepared = prepare_image(data, allowed=allowed) if isinstance(data, bytes) else data
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as source:
-                try:
-                    source_format = ImageFormat(source.format)
-                except (TypeError, ValueError) as exc:
-                    raise UnsupportedImageFormatError() from exc
-
-                frame_count = getattr(source, "n_frames", 1)
-                if frame_count != 1:
-                    raise InvalidImageError("Animated images are not supported.")
-
-                width, height = source.size
-                if width <= 0 or height <= 0:
-                    raise InvalidImageError("The image dimensions are invalid.")
-                if (
-                    width > _settings.max_image_dimension
-                    or height > _settings.max_image_dimension
-                ):
-                    raise ImageTooLargeError(
-                        f"An image side exceeds the {_settings.max_image_dimension}px limit."
-                    )
-                if width * height > _settings.max_image_pixels:
-                    raise ImageTooLargeError(
-                        f"The decoded image exceeds the {_settings.max_image_pixels:,} pixel limit."
-                    )
-
-                source.load()
-                had_alpha = source.mode in {"RGBA", "LA"} or "transparency" in source.info
-                oriented = ImageOps.exif_transpose(source)
-                normalized = _convert_to_srgb(oriented, preserve_alpha=had_alpha)
-                normalized.load()
-                clean = normalized.copy()
-                clean.info.clear()
-                return DecodedImage(clean, source_format, had_alpha)
-    except (ImageTooLargeError, InvalidImageError, UnsupportedImageFormatError):
-        raise
-    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
-        raise ImageTooLargeError("The decoded image dimensions exceed the allowed limit.") from exc
-    except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
-        raise InvalidImageError() from exc
+        return prepared.decode()
+    finally:
+        prepared.close()
 
 
 def _convert_to_srgb(image: Image.Image, *, preserve_alpha: bool) -> Image.Image:
     alpha = image.convert("RGBA").getchannel("A") if preserve_alpha else None
     icc_profile = image.info.get("icc_profile")
     if not icc_profile:
-        return image.convert("RGBA") if preserve_alpha else image.copy()
+        return image if not preserve_alpha or image.mode == "RGBA" else image.convert("RGBA")
 
     try:
         input_profile = ImageCms.ImageCmsProfile(io.BytesIO(icc_profile))

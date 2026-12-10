@@ -260,13 +260,28 @@ docker run --rm -p 62793:62793 \
 
 `POST /api/v1/image/age/detect`，使用 `multipart/form-data` 上传 `file`，返回 JSON。
 固定使用 **YuNet + 官方 MiVOLO v2**，CPU FP32、本地离线、人脸输入模式。
-复用通用图片大小、格式、EXIF 方向和请求 ID 约束。只接收图片文件，不接收图片 URL。
+按文件实际内容识别 **JPEG、PNG、静态 WebP、静态 HEIC/HEIF**，可直接上传手机相册原图。
+HEIC/HEIF 支持本镜像的 libheif/HEVC 解码器能打开的单张主图。其它图片接口的输入和输出格式见各自契约。
 
 ```bash
 curl --fail-with-body -X POST http://localhost:62793/api/v1/image/age/detect \
   -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
-  -F 'file=@source.jpg'
+  -F 'file=@source.HEIC'
 ```
+
+| 输入场景 | 接口行为 |
+| --- | --- |
+| HEIC 人像或带 HDR 增益图的照片 | 使用主图，跳过独立辅助图、深度图和缩略图。主图内的透明通道与白底合成 |
+| Live Photo | 上传导出的关键静态照片。配对 MOV 返回 `415` |
+| 动画、HEIF 序列或有多张独立照片的 HEIF | 返回 `400 / invalid_image`，请导出其中一张静态照片 |
+| ProRAW/DNG 或不支持的 HEIF 编码 | 返回 `415 / unsupported_image_format`，请导出 JPEG |
+| 损坏图像 | 返回 `400 / invalid_image`，请重新导出文件 |
+| 默认超过 20 MiB、40 MP 或单边 16,384 px | 返回 `413 / image_too_large`，请缩小分辨率或文件大小后上传。48 MP 原图适用此限制 |
+
+图片会规范化为模型使用的 8 位 sRGB。HEIF 采用容器的旋转与镜像变换，JPEG 等格式
+采用 EXIF 方向。嵌入的 ICC 经 LittleCMS 转换。受支持的 NCLX 色域和传递曲线转换到
+sRGB，PQ/HLG 主图使用固定 SDR 参考白与高光压缩。带 Apple HDR 增益图的照片直接使用其
+主图。HEIF 解码器固定为 `pillow-heif 1.9.0 / libheif 1.23.7`，单线程离线解码。
 
 响应示例（数值为说明用途）：
 
@@ -309,7 +324,7 @@ curl --fail-with-body -X POST http://localhost:62793/api/v1/image/age/detect \
 `face_count` 是本次返回的人脸数，达到上限时不代表整图总人数。
 `analysis_complete` 仅说明预定步骤完成，不保证找到了所有人物。
 
-`box` 为 EXIF 方向修正后原图的 `[x,y,width,height]` 像素坐标。
+`box` 为方向修正后原图的 `[x,y,width,height]` 像素坐标。
 `detection_score` 只表示人脸检测分数。MiVOLO v2 输出单个回归年龄，
 `estimated_age` 不等于真实年龄，不提供年龄置信区间或已校准的未成年概率。
 质量不合格或未推理的人脸返回 `estimated_age=null`。
@@ -322,7 +337,9 @@ curl --fail-with-body -X POST http://localhost:62793/api/v1/image/age/detect \
 ### 检测、质量与官方预处理
 
 - YuNet 2023mar 检测阈值 0.6，进入年龄推理的人脸分数至少为 0.8。
-  1024px 概览加原图重叠分块，跨分块 NMS 去重后逐脸分析。
+  1024px 概览加确定性重叠分块，跨分块 NMS 去重后逐脸分析。默认 20 块覆盖
+  4000×3000 和 4032×3024 原图的全部空间，竖图亦同。超出原始尺度预算时，
+  先缩放各分块以保留全图空间覆盖，并标记 `detection_budget_exceeded`。
 - 质量门控：原图人脸短边至少 64px、双眼距离至少 20px、边界截断检查、
   眼鼻关键点几何一致性检查（姿态代理指标）、64px 归一化图上的拉普拉斯清晰度和曝光检查。
   不合格人脸返回 `unknown`，跳过年龄推理。
@@ -375,19 +392,39 @@ docker run --rm -p 62793:62793 sonakit:local
 
 Docker 镜像设置 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1` 和禁用 HF telemetry。
 所有人脸检测、质量检查和年龄估计在本地执行，不把图片发送到第三方或云端 API。
-年龄接口在读取上传内容前取得并发名额，使用公开 multipart 解析器 API 在内存流式解析，
+年龄接口使用独立的上传名额，通过公开 multipart 解析器 API 在内存流式解析，
 不使用默认 UploadFile 临时文件。只允许一个 `file` 字段，文件最多 20 MiB，额外 multipart
 开销最多 64 KiB，单个 part 的原始头部最多 8 KiB。上传默认 30 秒超时，返回
 `408 / age_upload_timeout` 并释放名额；推理过程中不把图片、裁剪或年龄写入应用日志或持久化文件。
 如需挂载同一组固定权重，可设置 `SONAKIT_AGE_MODEL_DIR=/models/age`；目录内仍必须通过
-相同清单校验。默认每个 worker 加载一套模型并预热，最多同时执行 1 个年龄请求。
+相同清单校验。每个 worker 加载一套模型并预热。
 
-队列超时返回 `503 / age_busy`；运行时不可用返回 `503 / age_unavailable`；
+上传结束后，服务先探测主图与方向修正后的尺寸，再进入推理调度器。等待中的图片默认最多
+8 张且合计不超过 40 MiB。年龄检测使用自己的推理调度器，从容器的可用内存中按像素数
+为每张图预留解码空间，取得名额后执行一次像素解码。
+容器已用内存包含常驻模型。调度器另外保留 128 MiB 余量，并为每张在途图预留压缩数据、
+128 MiB 工作空间和像素缓冲。普通图按每像素 24 字节估算，带透明通道或高位深的图按
+32 字节。Linux cgroup 实测结果用于评估这些预算。
+
+默认从 1 个推理名额启动。单 worker 的 Linux 部署在能读取 cgroup v2 资源指标时，
+如有持续排队且 CPU、内存和处理耗时允许，可自动升至 2 个名额。
+资源或延迟出现压力时降回 1，已开始的任务继续执行。资源指标不可读，或
+`GUNICORN_WORKERS` / `WEB_CONCURRENCY` 声明了多个 worker 时，自动模式保持每 worker
+1 个名额，并按声明的 worker 数量平分 cgroup 可用内存。自定义启动命令应声明实际
+worker 数，也可使用每容器一个 worker。可设置 `SONAKIT_AGE_CONCURRENCY` 固定每
+worker 的推理名额。
+
+上传名额已满、队列已满或等待超时、解码内存预算不足时返回 `503 / age_busy`。
+运行时不可用返回 `503 / age_unavailable`；
 推理异常或无效输出返回 `503 / age_inference_failed`。故障不返回成功的空检测。
-`SONAKIT_AGE_PROCESSING_TIMEOUT_SECONDS` 是步骤间检查的协作式预算，不硬中止
-已开始的原生推理，不保证请求恰在该秒数内结束。请求取消后也会等待正在执行的工作释放容量。
+`SONAKIT_AGE_PROCESSING_TIMEOUT_SECONDS` 覆盖解码、人脸检测、质量检查和估龄。
+每阶段及原生调用返回时检查时间，预算用尽附带 `processing_budget_exceeded` 和
+`analysis_complete=false`，即使没有检出人脸也一样。正在执行的原生工作完成后释放名额。
 
 ### 许可与验证范围
+
+公开手机样本、分块覆盖和混合负载数据见 [本地验证记录](docs/image-age-validation.md)。
+实岁标签、身份隔离、质量门槛校准和独立验收见 [标注评测流程](docs/age-evaluation.md)。
 
 YuNet 为 MIT；MiVOLO 仓库代码为 Apache-2.0；官方 HF v2 仓库/权重标注
 **CC-BY-NC-4.0**，商用需另获授权。当前开发选型不代表已获得商业授权，也未进行付费采购。
@@ -513,12 +550,15 @@ curl -X POST http://localhost:62793/api/v1/video/thumbnail \
 | `SONAKIT_NUDITY_MODEL_PATH` | 未设置，使用应用包内 `640m` 模型 |
 | `SONAKIT_NUDITY_INFERENCE_RESOLUTION` | `640`；自定义模型可选 `320`，须与权重匹配 |
 | `SONAKIT_AGE_MODEL_DIR` | 未设置，使用包内固定模型；指定目录仍校验相同清单 |
-| `SONAKIT_AGE_CONCURRENCY` | `1`，范围 `1`–`8`，每个 worker 独立额度 |
+| `SONAKIT_AGE_CONCURRENCY` | 未设置时自动在 `1`–`2` 调度。显式设置 `1`–`8` 可固定每个 worker 的额度 |
+| `SONAKIT_AGE_UPLOAD_CONCURRENCY` | `4`，独立上传名额，范围 `1`–`32` |
+| `SONAKIT_AGE_QUEUE_MAX_REQUESTS` | `8`，推理队列等待请求数上限 |
+| `SONAKIT_AGE_QUEUE_MAX_BYTES` | `41943040`，推理队列中上传文件的总字节数上限 |
 | `SONAKIT_AGE_QUEUE_TIMEOUT_SECONDS` | `5`，范围 `0.1`–`60` |
 | `SONAKIT_AGE_UPLOAD_TIMEOUT_SECONDS` | `30`，范围 `0.1`–`120`，超时返回 408 |
 | `SONAKIT_AGE_PROCESSING_TIMEOUT_SECONDS` | `15`，范围 `0.1`–`120`，协作式推理预算 |
 | `SONAKIT_AGE_MAX_FACES` | `32`，范围 `1`–`128`，超限进入不完整分析 |
-| `SONAKIT_AGE_MAX_TILES` | `16`，范围 `1`–`64`，不含一张概览图 |
+| `SONAKIT_AGE_MAX_TILES` | `20`，范围 `1`–`64`，不含一张概览图 |
 | `SONAKIT_VIDEO_THUMBNAIL_CONCURRENCY` | `2` |
 | `SONAKIT_VIDEO_THUMBNAIL_MAX_DURATION_SECONDS` | `1800` |
 | `SONAKIT_VIDEO_THUMBNAIL_MAX_OUTPUT_WIDTH` | `1080` |

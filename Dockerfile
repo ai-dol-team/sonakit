@@ -93,7 +93,7 @@ COPY --from=builder --chown=sonakit:sonakit /app/.venv /app/.venv
 USER sonakit
 
 # Validate native runtime dependencies and packaged weights in the final image too.
-RUN --network=none python -c "from sonakit.capabilities.image_age.service import validate_runtime; validate_runtime()"
+RUN --network=none python -c "from pillow_heif import libheif_info; info = libheif_info(); assert info['libheif'] == '1.23.7' and 'libde265' in info['decoders']; from sonakit.capabilities.image_age.service import validate_runtime; validate_runtime()"
 
 EXPOSE 62793
 

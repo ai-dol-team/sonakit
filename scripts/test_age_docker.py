@@ -36,14 +36,21 @@ def encode(image: Image.Image, image_format: str = "PNG", **kwargs) -> bytes:
     return output.getvalue()
 
 
-def post(base: str, payload: bytes | None, *, request_id: str | None = REQUEST_ID):
+def post(
+    base: str,
+    payload: bytes | None,
+    *,
+    request_id: str | None = REQUEST_ID,
+    filename: str = "source.bin",
+    content_type: str = "application/octet-stream",
+):
     boundary = f"sonakit-{uuid4()}"
     body = b""
     if payload is not None:
         body = (
             (
                 f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
-                'filename="source.bin"\r\nContent-Type: application/octet-stream\r\n\r\n'
+                f'filename="{filename}"\r\nContent-Type: {content_type}\r\n\r\n'
             ).encode()
             + payload
             + b"\r\n"

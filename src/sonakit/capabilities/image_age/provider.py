@@ -14,12 +14,13 @@ from time import monotonic
 import cv2
 import numpy as np
 
-from .models import AgeReason
+from .models import DEFAULT_POLICY, AgePolicy, AgeReason
 
 ASSETS = Path(__file__).parent / "assets"
 MANIFEST = json.loads((ASSETS / "manifest.json").read_text())
 MODEL_VERSION = MANIFEST["model_version"]
 DETECTION_EDGE = 1024
+TILE_STEP = 896
 DETECTION_TOP_K = 5000
 
 
@@ -35,6 +36,35 @@ class FaceCandidate:
 class FaceScan:
     faces: list[FaceCandidate]
     reasons: list[AgeReason]
+
+
+def detection_tiles(
+    width: int, height: int, max_tiles: int
+) -> tuple[list[tuple[int, int, int, int]], bool]:
+    """Fit a full-image grid, keeping native resolution wherever the tile budget allows."""
+    columns = max(1, 1 + math.ceil((width - DETECTION_EDGE) / TILE_STEP))
+    rows = max(1, 1 + math.ceil((height - DETECTION_EDGE) / TILE_STEP))
+    if columns == rows == 1:
+        return [], False
+
+    best_scale, best_columns, best_rows = 0.0, 1, 1
+    for nx in range(1, min(columns, max_tiles) + 1):
+        ny = min(rows, max_tiles // nx)
+        scale = min(
+            1.0,
+            (DETECTION_EDGE + (nx - 1) * TILE_STEP) / width,
+            (DETECTION_EDGE + (ny - 1) * TILE_STEP) / height,
+        )
+        if scale > best_scale or (scale == best_scale and nx * ny < best_columns * best_rows):
+            best_scale, best_columns, best_rows = scale, nx, ny
+
+    if best_columns == best_rows == 1:
+        return [], True  # the overview already describes this grid at the same scale
+    edge = math.ceil(DETECTION_EDGE / best_scale)
+    tile_width, tile_height = min(edge, width), min(edge, height)
+    xs = [round(i * (width - tile_width) / max(1, best_columns - 1)) for i in range(best_columns)]
+    ys = [round(i * (height - tile_height) / max(1, best_rows - 1)) for i in range(best_rows)]
+    return [(x, y, x + tile_width, y + tile_height) for y in ys for x in xs], best_scale < 1
 
 
 def verify_models(directory: Path) -> None:
@@ -132,19 +162,9 @@ class LocalAgeProvider:
 
     def scan(self, rgb: np.ndarray, *, max_faces: int, max_tiles: int, deadline: float) -> FaceScan:
         height, width = rgb.shape[:2]
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        views = [(0, 0, width, height)]
-        reasons: list[AgeReason] = []
-        if max(width, height) > DETECTION_EDGE:
-            # An overview plus overlapping original-resolution tiles protects small faces.
-            xs = list(range(0, max(1, width - DETECTION_EDGE + 1), 896))
-            ys = list(range(0, max(1, height - DETECTION_EDGE + 1), 896))
-            xs = sorted(set([*xs, max(0, width - DETECTION_EDGE)]))
-            ys = sorted(set([*ys, max(0, height - DETECTION_EDGE)]))
-            tiles = [(x, y, min(width, x + 1024), min(height, y + 1024)) for y in ys for x in xs]
-            if len(tiles) > max_tiles:
-                reasons.append(AgeReason.DETECTION_LIMIT)
-            views.extend(tiles[:max_tiles])
+        tiles, reduced = detection_tiles(width, height, max_tiles)
+        views = [(0, 0, width, height), *tiles]
+        reasons = [AgeReason.DETECTION_LIMIT] if reduced else []
         candidates: list[FaceCandidate] = []
         for left, top, right, bottom in views:
             if len(candidates) >= DETECTION_TOP_K:
@@ -153,24 +173,26 @@ class LocalAgeProvider:
             if monotonic() >= deadline:
                 reasons.append(AgeReason.TIME_LIMIT)
                 break
-            view = bgr[top:bottom, left:right]
+            view = rgb[top:bottom, left:right]
             scale = min(1.0, DETECTION_EDGE / max(view.shape[:2]))
             if scale < 1:
                 view = cv2.resize(
                     view,
                     (max(1, round(view.shape[1] * scale)), max(1, round(view.shape[0] * scale))),
                 )
-            rows = self._detect_view(view)
+            rows = self._detect_view(cv2.cvtColor(view, cv2.COLOR_RGB2BGR))
+            sx = (right - left) / view.shape[1]
+            sy = (bottom - top) / view.shape[0]
             if len(rows) >= DETECTION_TOP_K:
                 reasons.append(AgeReason.DETECTION_LIMIT)
             for row in rows[: DETECTION_TOP_K - len(candidates)]:
-                x, y, w, h = row[:4] / scale
+                x, y, w, h = row[:4] * [sx, sy, sx, sy]
                 x, y = float(x) + left, float(y) + top
                 x1, y1 = max(0, math.floor(x)), max(0, math.floor(y))
                 x2, y2 = min(width, math.ceil(x + w)), min(height, math.ceil(y + h))
                 if x2 <= x1 or y2 <= y1:
                     continue
-                points = row[4:14].reshape(5, 2) / scale + [left, top]
+                points = row[4:14].reshape(5, 2) * [sx, sy] + [left, top]
                 candidates.append(
                     FaceCandidate(
                         (x1, y1, x2 - x1, y2 - y1),
@@ -181,13 +203,15 @@ class LocalAgeProvider:
                 )
         if len(candidates) >= DETECTION_TOP_K:
             reasons.append(AgeReason.DETECTION_LIMIT)
+        if monotonic() >= deadline:
+            reasons.append(AgeReason.TIME_LIMIT)
         if not candidates:
             return FaceScan([], list(dict.fromkeys(reasons)))
-        # Merge duplicates across tiles before applying the face-processing limit.
-        indices = cv2.dnn.NMSBoxes(
-            [list(face.box) for face in candidates], [face.score for face in candidates], 0.0, 0.3
-        )
+        # Prefer a fully contained face over a duplicate cut off by a tile seam.
+        ranks = [face.score + (0 if face.clipped else 1) for face in candidates]
+        indices = cv2.dnn.NMSBoxes([list(face.box) for face in candidates], ranks, 0.0, 0.3)
         faces = [candidates[int(i)] for i in np.asarray(indices).reshape(-1)]
+        faces.sort(key=lambda face: face.score, reverse=True)
         if len(faces) > max_faces:
             reasons.append(AgeReason.FACE_LIMIT)
         if monotonic() >= deadline:
@@ -217,12 +241,14 @@ def validate_age_output(raw: np.ndarray) -> float:
     return age
 
 
-def quality_reasons(rgb: np.ndarray, face: FaceCandidate) -> list[AgeReason]:
+def quality_reasons(
+    rgb: np.ndarray, face: FaceCandidate, policy: AgePolicy = DEFAULT_POLICY
+) -> list[AgeReason]:
     x, y, w, h = face.box
     reasons = []
-    if face.score < 0.8:
+    if face.score < policy.min_detection_score:
         reasons.append(AgeReason.LOW_SCORE)
-    if min(w, h) < 64:
+    if min(w, h) < policy.min_face_side:
         reasons.append(AgeReason.SMALL)
     if face.clipped:
         reasons.append(AgeReason.CLIPPED)
@@ -230,16 +256,16 @@ def quality_reasons(rgb: np.ndarray, face: FaceCandidate) -> list[AgeReason]:
     # YuNet: right eye, left eye, nose, right mouth corner, left mouth corner.
     eye_vector = points[1] - points[0]
     distance = float(np.linalg.norm(eye_vector))
-    if distance < 20:
+    if distance < policy.min_eye_distance:
         reasons.append(AgeReason.SMALL)
     if distance > 0:
         horizontal = eye_vector / distance
         vertical = np.array([-horizontal[1], horizontal[0]])
         relative_nose = (points[2] - (points[0] + points[1]) / 2) / distance
         if (
-            abs(math.degrees(math.atan2(eye_vector[1], eye_vector[0]))) > 25
-            or abs(float(relative_nose @ horizontal)) > 0.35
-            or not 0.15 <= float(relative_nose @ vertical) <= 1.1
+            abs(math.degrees(math.atan2(eye_vector[1], eye_vector[0]))) > policy.max_roll_degrees
+            or abs(float(relative_nose @ horizontal)) > policy.max_nose_offset
+            or not policy.min_nose_drop <= float(relative_nose @ vertical) <= policy.max_nose_drop
             or (points[:, 0] < x).any()
             or (points[:, 0] > x + w).any()
             or (points[:, 1] < y).any()
@@ -248,10 +274,13 @@ def quality_reasons(rgb: np.ndarray, face: FaceCandidate) -> list[AgeReason]:
             reasons.append(AgeReason.POSE)
     gray = cv2.cvtColor(rgb[y : y + h, x : x + w], cv2.COLOR_RGB2GRAY)
     normalized = cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
-    if float(cv2.Laplacian(normalized, cv2.CV_64F).var()) < 30:
+    if float(cv2.Laplacian(normalized, cv2.CV_64F).var()) < policy.min_sharpness:
         reasons.append(AgeReason.BLUR)
     mean = float(normalized.mean())
     clipped_fraction = float(((normalized < 10) | (normalized > 245)).mean())
-    if mean < 25 or mean > 230 or clipped_fraction > 0.5:
+    if (
+        not policy.min_mean_luma <= mean <= policy.max_mean_luma
+        or clipped_fraction > policy.max_clipped_luma_fraction
+    ):
         reasons.append(AgeReason.LIGHT)
     return list(dict.fromkeys(reasons))

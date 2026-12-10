@@ -289,25 +289,6 @@ def test_api_and_image_error_contract(provider):
         assert invalid.json()["code"] == "invalid_image"
 
 
-def test_shared_image_queue_timeout_releases_age_slot(provider, monkeypatch):
-    gate = threading.BoundedSemaphore(1)
-    gate.acquire()
-    age_gate = threading.BoundedSemaphore(1)
-    monkeypatch.setattr(service, "image_processing_semaphore", gate)
-    monkeypatch.setattr(service, "age_processing_semaphore", age_gate)
-    token = service.age_admission_deadline.set(monotonic() + 0.01)
-    try:
-        with pytest.raises(CapabilityError) as error:
-            service.detect_image(image_bytes())
-        assert error.value.code == "age_busy"
-        assert age_gate.acquire(blocking=False)
-        age_gate.release()
-        assert provider.calls == 0
-    finally:
-        service.age_admission_deadline.reset(token)
-        gate.release()
-
-
 def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch):
     router = importlib.import_module("sonakit.capabilities.image_age.router")
     monkeypatch.setattr(service._settings, "age_concurrency", 1)
@@ -355,24 +336,23 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
                         assert busy.json()["code"] == "age_busy"
                         body_read = False
 
-                        async def unread_body():
+                        async def invalid_body():
                             nonlocal body_read
                             body_read = True
-                            yield b"must not be parsed while inference capacity is busy"
+                            yield b"invalid multipart data"
 
-                        early_busy = await client.post(
+                        invalid = await client.post(
                             "/api/v1/image/age/detect",
-                            content=unread_body(),
+                            content=invalid_body(),
                             headers={"Content-Type": "multipart/form-data; boundary=test"},
                         )
-                        assert early_busy.status_code == 503
-                        assert body_read is False
+                        assert invalid.status_code == 400
+                        assert body_read is True
                         with anyio.fail_after(1):
                             assert (await client.get("/probe")).json() == {"ok": True}
                     finally:
                         release.set()
                 await post()
-                assert service.age_admission_deadline.get() is None
         finally:
             release.set()
             limiter.total_tokens = previous
@@ -380,30 +360,114 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
     anyio.run(exercise)
 
 
-def test_upload_timeout_releases_admission_without_starting_inference(provider, monkeypatch):
-    monkeypatch.setattr(service._settings, "age_upload_timeout_seconds", 0.1)
+def test_slow_upload_does_not_block_inference_and_releases_upload_slot(provider, monkeypatch):
+    monkeypatch.setattr(service._settings, "age_upload_timeout_seconds", 0.2)
+    monkeypatch.setattr(service._settings, "age_upload_concurrency", 2)
 
     async def exercise():
+        started = anyio.Event()
+        timed_out = anyio.Event()
+        payload = image_bytes()
+
         async def slow_body():
-            await anyio.sleep(1)
+            started.set()
+            await anyio.sleep_forever()
             yield b"not reached"
 
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(age_app()), base_url="http://test"
         ) as client:
-            response = await client.post(
-                "/api/v1/image/age/detect",
-                content=slow_body(),
-                headers={"Content-Type": "multipart/form-data; boundary=test"},
-            )
-            assert response.status_code == 408
-            assert response.json()["code"] == "age_upload_timeout"
-            assert provider.calls == 0
+
+            async def upload():
+                response = await client.post(
+                    "/api/v1/image/age/detect",
+                    content=slow_body(),
+                    headers={"Content-Type": "multipart/form-data; boundary=test"},
+                )
+                assert response.status_code == 408
+                assert response.json()["code"] == "age_upload_timeout"
+                timed_out.set()
+
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(upload)
+                await started.wait()
+                fast = await client.post(
+                    "/api/v1/image/age/detect", files={"file": ("x.png", payload)}
+                )
+                assert fast.status_code == 200
+                assert not timed_out.is_set()
+
             recovered = await client.post(
-                "/api/v1/image/age/detect", files={"file": ("x.png", image_bytes())}
+                "/api/v1/image/age/detect", files={"file": ("x.png", payload)}
             )
             assert recovered.status_code == 200
-            assert service.age_admission_deadline.get() is None
+            assert provider.calls == 2
+
+    anyio.run(exercise)
+
+
+def test_disconnected_queued_request_releases_its_buffer_without_inference(provider, monkeypatch):
+    router = importlib.import_module("sonakit.capabilities.image_age.router")
+    monkeypatch.setattr(service._settings, "age_concurrency", 1)
+    payload = image_bytes()
+    prefix = b'--photo\r\nContent-Disposition: form-data; name="file"; filename="test.png"\r\n\r\n'
+    body = prefix + payload + b"\r\n--photo--\r\n"
+    result = service.detect_image(payload)
+
+    async def exercise():
+        active = anyio.Event()
+        release = anyio.Event()
+        disconnected = anyio.Event()
+        response_finished = anyio.Event()
+        calls = []
+
+        def detect(*args):
+            calls.append(1)
+            anyio.from_thread.run_sync(active.set)
+            anyio.from_thread.run(release.wait)
+            return result
+
+        async def send_request(leave: anyio.Event, expected):
+            sent = False
+
+            async def receive():
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                await leave.wait()
+                return {"type": "http.disconnect"}
+
+            request = Request(
+                {
+                    "type": "http",
+                    "headers": [(b"content-type", b"multipart/form-data; boundary=photo")],
+                },
+                receive,
+            )
+            response = await router.detect(request)
+            if expected == 499:
+                assert response.status_code == expected
+                response_finished.set()
+            else:
+                assert response == result
+
+        monkeypatch.setattr(router, "detect_image", detect)
+        async with anyio.create_task_group() as tasks:
+            with anyio.fail_after(3):
+                tasks.start_soon(send_request, anyio.Event(), 200)
+                try:
+                    await active.wait()
+                    scheduler = router._admission.get()
+                    tasks.start_soon(send_request, disconnected, 499)
+                    while not scheduler._queue:
+                        await anyio.sleep(0.01)
+                    disconnected.set()
+                    await response_finished.wait()
+                    assert scheduler._pending_bytes == 0
+                    assert len(calls) == 1
+                finally:
+                    release.set()
 
     anyio.run(exercise)
 
