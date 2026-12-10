@@ -18,7 +18,7 @@ from test_age_docker import encode, expect_error, post, server
 from test_age_photo_docker import begin_slow_upload, worker_high_water_kib
 
 from sonakit.capabilities.image_age.provider import detection_tiles
-from sonakit.core.config import get_settings
+from sonakit.capabilities.image_age.service import MAX_TILES
 
 Box = tuple[int, int, int, int]
 # Face rectangle annotated on the 512 × 512 NASA reference in display coordinates.
@@ -45,7 +45,7 @@ def report(case: str, **values) -> None:
 
 
 def verify_grid(width: int, height: int) -> None:
-    tiles, reduced = detection_tiles(width, height, get_settings().age_max_tiles)
+    tiles, reduced = detection_tiles(width, height, MAX_TILES)
     assert not reduced
     x_spans = sorted({(x, right) for x, _, right, _ in tiles})
     y_spans = sorted({(y, bottom) for _, y, _, bottom in tiles})

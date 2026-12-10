@@ -6,8 +6,9 @@ services:
       dockerfile: Dockerfile
     ports:
       - "62793:62793"
+    cpus: ${SONAKIT_CONTAINER_CPUS:-4.0}
+    mem_limit: ${SONAKIT_CONTAINER_MEMORY:-2g}
     environment:
       SERVICE_NAME: "sonakit"
-      GUNICORN_WORKERS: "1"
       GUNICORN_TIMEOUT: "120"
     restart: unless-stopped

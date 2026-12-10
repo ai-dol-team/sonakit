@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import io
-import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -48,7 +47,6 @@ class DecodedImage:
 
 
 _settings = get_settings()
-image_processing_semaphore = threading.BoundedSemaphore(_settings.image_concurrency)
 
 
 def ensure_upload_size(data: bytes) -> None:
@@ -107,6 +105,7 @@ class PreparedImage:
     source: Image.Image | HeifImage | None
     source_format: ImageFormat
     size: tuple[int, int]
+    encoded_size: int
 
     @property
     def pixels(self) -> int:
@@ -162,7 +161,7 @@ def prepare_image(data: bytes, *, allowed: frozenset[ImageFormat] = PHOTO_FORMAT
                 raise _unsupported(allowed)
             primary = open_primary(data)
             _validate_dimensions(primary.size)
-            return PreparedImage(primary, ImageFormat.HEIF, primary.size)
+            return PreparedImage(primary, ImageFormat.HEIF, primary.size, len(data))
         # Recognize an exported still separately from a Live Photo video or other ISO BMFF media.
         if data[4:8] == b"ftyp" and ImageFormat.HEIF in allowed:
             raise _unsupported(allowed)
@@ -174,7 +173,7 @@ def prepare_image(data: bytes, *, allowed: frozenset[ImageFormat] = PHOTO_FORMAT
             _validate_dimensions(source.size)
             if getattr(source, "n_frames", 1) != 1:
                 raise InvalidImageError("Upload one static photo. Export a single still frame.")
-            return PreparedImage(source, ImageFormat(source.format), source.size)
+            return PreparedImage(source, ImageFormat(source.format), source.size, len(data))
         except BaseException:
             source.close()
             raise
@@ -191,11 +190,11 @@ def decode_image(
 
 
 def _convert_to_srgb(image: Image.Image, *, preserve_alpha: bool) -> Image.Image:
-    alpha = image.convert("RGBA").getchannel("A") if preserve_alpha else None
     icc_profile = image.info.get("icc_profile")
     if not icc_profile:
         return image if not preserve_alpha or image.mode == "RGBA" else image.convert("RGBA")
 
+    alpha = image.convert("RGBA").getchannel("A") if preserve_alpha else None
     try:
         input_profile = ImageCms.ImageCmsProfile(io.BytesIO(icc_profile))
         output_profile = ImageCms.createProfile("sRGB")
@@ -213,6 +212,10 @@ def _convert_to_srgb(image: Image.Image, *, preserve_alpha: bool) -> Image.Image
 
 
 def flatten_alpha(image: Image.Image, background_color: str) -> Image.Image:
+    if "transparency" not in image.info and not any(
+        band in {"A", "a"} for band in image.getbands()
+    ):
+        return image if image.mode == "RGB" else image.convert("RGB")
     rgba = image.convert("RGBA")
     background = Image.new("RGBA", rgba.size, background_color)
     background.alpha_composite(rgba)

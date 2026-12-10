@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from time import perf_counter
 
+import cv2
 import structlog
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
@@ -17,6 +18,8 @@ from sonakit.core.config import get_settings
 from sonakit.core.errors import CapabilityError
 from sonakit.core.logging import configure_logging
 from sonakit.core.observability import bind_request_context, serialize_exception
+from sonakit.core.resource_middleware import ResourceMiddleware
+from sonakit.core.resources import get_scheduler
 
 settings = get_settings()
 logger = structlog.get_logger(__name__)
@@ -24,10 +27,12 @@ logger = structlog.get_logger(__name__)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    cv2.setNumThreads(1)
     for capability in CAPABILITY_MODULES:
         if capability.validate_runtime is not None:
             capability.validate_runtime()
         logger.info("capability.ready", message="Capability is ready", capability=capability.name)
+    get_scheduler()
     yield
 
 
@@ -83,6 +88,7 @@ if settings.cors_origins:
         allow_headers=["*"],
         expose_headers=[
             "X-Request-ID",
+            "Retry-After",
             "Content-Disposition",
             "X-Image-Width",
             "X-Image-Height",
@@ -99,6 +105,9 @@ if settings.cors_origins:
             "X-Source-Duration-Seconds",
         ],
     )
+
+
+app.add_middleware(ResourceMiddleware)
 
 
 @app.middleware("http")
@@ -143,14 +152,25 @@ async def capability_error_handler(request: Request, exc: CapabilityError) -> JS
     logger.warning(
         "capability.failed",
         message="Capability request failed",
-        error=serialize_exception(exc),
+        reason=exc.reason,
+        **(
+            {"error": serialize_exception(exc)}
+            if exc.status_code >= 500 and exc.reason is None
+            else {}
+        ),
         code=exc.code,
         http_status_code=exc.status_code,
         path=request.url.path,
     )
     return JSONResponse(
         status_code=exc.status_code,
-        content={"code": exc.code, "detail": exc.detail, "request_id": request.state.request_id},
+        content={
+            "code": exc.code,
+            "detail": exc.detail,
+            "request_id": request.state.request_id,
+            **({"reason": exc.reason} if exc.reason else {}),
+        },
+        headers=({"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None),
     )
 
 

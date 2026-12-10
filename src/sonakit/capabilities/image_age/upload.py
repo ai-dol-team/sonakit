@@ -63,8 +63,6 @@ class _ImagePart:
         disposition, options = parse_options_header(self.headers.get(b"content-disposition"))
         if disposition.lower() != b"form-data" or options.get(b"name") != b"file":
             raise _invalid("The only accepted form field is file.")
-        if b"filename" not in options:
-            raise _invalid("The file form field must include a filename parameter.")
         self.file_headers = True
         self.in_headers = False
 
@@ -84,24 +82,24 @@ class _ImagePart:
         self.ended = True
 
 
-async def read_image_upload(request: Request, max_upload_bytes: int) -> bytes:
-    """Read exactly one file part, without UploadFile, form parsing or temporary files."""
+def request_media_type(request: Request) -> tuple[bytes, dict[bytes, bytes]]:
     content_types = request.headers.getlist("content-type")
     if len(content_types) > 1:
         raise _invalid("Only one Content-Type header is accepted.")
     content_type = content_types[0] if content_types else ""
     if len(content_type) > PART_HEADER_BYTES:
-        raise ImageTooLargeError("The multipart Content-Type header is too large.")
+        raise ImageTooLargeError("The Content-Type header is too large.")
     media_type, options = parse_options_header(content_type)
-    if media_type.lower() != b"multipart/form-data":
-        raise CapabilityError("unsupported_upload_type", "Use multipart/form-data.", 415)
-    boundary = options.get(b"boundary", b"")
-    if not _BOUNDARY.fullmatch(boundary) or boundary.endswith(b" "):
-        raise _invalid("The multipart boundary is missing or invalid.")
+    encodings = request.headers.getlist("content-encoding")
+    if encodings and (len(encodings) != 1 or encodings[0].strip().lower() != "identity"):
+        raise CapabilityError(
+            "unsupported_content_encoding", "Send an uncompressed HTTP request body.", 415
+        )
+    return media_type.lower(), options
 
-    maximum_body = max_upload_bytes + MULTIPART_OVERHEAD_BYTES
+
+def content_length(request: Request, maximum_body: int) -> int | None:
     lengths = request.headers.getlist("content-length")
-    expected_length = None
     if lengths:
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
             raise _invalid("The Content-Length header is invalid.")
@@ -109,8 +107,40 @@ async def read_image_upload(request: Request, max_upload_bytes: int) -> bytes:
         normalized = lengths[0].lstrip("0") or "0"
         limit = str(maximum_body)
         if len(normalized) > len(limit) or (len(normalized) == len(limit) and normalized > limit):
-            raise ImageTooLargeError("The multipart request exceeds the body size limit.")
-        expected_length = int(normalized)
+            raise ImageTooLargeError("The request exceeds the body size limit.")
+        return int(normalized)
+    return None
+
+
+async def read_bounded_body(request: Request, maximum: int) -> bytes:
+    expected = content_length(request, maximum)
+    body = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > maximum:
+                raise ImageTooLargeError("The request exceeds the body size limit.")
+            body.extend(chunk)
+    except ClientDisconnect:
+        raise _invalid("The request body is incomplete.") from None
+    if expected is not None and len(body) != expected:
+        raise _invalid("The request length does not match Content-Length.")
+    return bytes(body)
+
+
+async def read_image_upload(
+    request: Request, max_upload_bytes: int, *, boundary: bytes | None = None
+) -> bytes:
+    """Read exactly one file part without temporary files."""
+    if boundary is None:
+        media_type, options = request_media_type(request)
+        if media_type != b"multipart/form-data":
+            raise CapabilityError("unsupported_upload_type", "Use multipart/form-data.", 415)
+        boundary = options.get(b"boundary", b"")
+    if not _BOUNDARY.fullmatch(boundary) or boundary.endswith(b" "):
+        raise _invalid("The multipart boundary is missing or invalid.")
+
+    maximum_body = max_upload_bytes + MULTIPART_OVERHEAD_BYTES
+    expected_length = content_length(request, maximum_body)
 
     part = _ImagePart(max_upload_bytes)
     parser = MultipartParser(

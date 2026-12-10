@@ -19,7 +19,12 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from sonakit.capabilities.image_age.models import DEFAULT_POLICY, AgeDetectionResponse, AgePolicy
-from sonakit.capabilities.image_age.service import detect_image, validate_runtime
+from sonakit.capabilities.image_age.service import (
+    MAX_FACES,
+    MAX_TILES,
+    detect_image,
+    validate_runtime,
+)
 from sonakit.core.config import get_settings
 from sonakit.core.errors import CapabilityError
 
@@ -373,9 +378,9 @@ def main() -> None:
             "max_upload_bytes": settings.max_upload_bytes,
             "max_image_pixels": settings.max_image_pixels,
             "max_image_dimension": settings.max_image_dimension,
-            "max_tiles": settings.age_max_tiles,
-            "max_faces": settings.age_max_faces,
-            "processing_timeout_seconds": settings.age_processing_timeout_seconds,
+            "max_tiles": MAX_TILES,
+            "max_faces": MAX_FACES,
+            "processing_timeout_seconds": settings.image_request_timeout_seconds,
         },
         **make_report(outcomes),
     }

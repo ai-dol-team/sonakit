@@ -249,21 +249,6 @@ def test_inference_failure_is_not_reported_as_safe(client, detector) -> None:
     assert post(client).status_code == 200
 
 
-def test_busy_admission_times_out_and_recovers(client, detector, monkeypatch) -> None:
-    semaphore = threading.BoundedSemaphore(1)
-    semaphore.acquire()
-    monkeypatch.setattr(service, "nudity_processing_semaphore", semaphore)
-    monkeypatch.setattr(service._settings, "nudity_queue_timeout_seconds", 0.01)
-    try:
-        response = post(client)
-        assert response.status_code == 503
-        assert response.json()["code"] == "nudity_busy"
-        assert detector.images == []
-    finally:
-        semaphore.release()
-    assert post(client).status_code == 200
-
-
 def test_runtime_validation_fails_for_broken_model(monkeypatch) -> None:
     def broken_model():
         raise ValueError("broken model")
@@ -291,7 +276,7 @@ def test_model_initialization_is_shared_under_concurrent_access(monkeypatch, tmp
     model_path = tmp_path / "640m.onnx"
     model_path.write_bytes(b"fake weights")
     monkeypatch.setattr(service, "_DEFAULT_MODEL_PATH", model_path)
-    monkeypatch.setattr(service, "NudeDetector", Detector)
+    monkeypatch.setattr(service, "_CpuNudeDetector", Detector)
     monkeypatch.setattr(service, "_detector", None)
     monkeypatch.setattr(service._settings, "nudity_model_path", None)
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -313,7 +298,7 @@ def test_failed_warmup_does_not_publish_a_broken_detector(monkeypatch, tmp_path)
     model_path = tmp_path / "640m.onnx"
     model_path.write_bytes(b"fake weights")
     monkeypatch.setattr(service, "_DEFAULT_MODEL_PATH", model_path)
-    monkeypatch.setattr(service, "NudeDetector", BrokenDetector)
+    monkeypatch.setattr(service, "_CpuNudeDetector", BrokenDetector)
     monkeypatch.setattr(service, "_detector", None)
     monkeypatch.setattr(service._settings, "nudity_model_path", None)
     with pytest.raises(RuntimeError):
@@ -332,56 +317,42 @@ def test_unavailable_model_returns_503_without_success_payload(client, monkeypat
     assert "private model path" not in response.text
 
 
-def test_shared_image_capacity_timeout_releases_nudity_capacity(client, detector, monkeypatch):
-    image_gate = threading.BoundedSemaphore(1)
-    image_gate.acquire()
-    nudity_gate = threading.BoundedSemaphore(1)
-    monkeypatch.setattr(service, "image_processing_semaphore", image_gate)
-    monkeypatch.setattr(service, "nudity_processing_semaphore", nudity_gate)
-    monkeypatch.setattr(service._settings, "nudity_queue_timeout_seconds", 0.01)
-    try:
-        response = post(client)
-        assert response.status_code == 503
-        assert response.json()["code"] == "nudity_busy"
-        assert detector.images == []
-    finally:
-        image_gate.release()
-    assert post(client).status_code == 200
+def test_cpu_detector_uses_one_native_thread_per_call(monkeypatch):
+    from types import SimpleNamespace
 
+    observed = {}
 
-def test_default_configuration_uses_bundled_640m():
-    from sonakit.core.config import Settings
+    def session(model_path, *, sess_options, providers):
+        observed.update(
+            model_path=model_path,
+            intra=sess_options.intra_op_num_threads,
+            inter=sess_options.inter_op_num_threads,
+            providers=providers,
+        )
+        return SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="image")])
 
-    settings = Settings(nudity_model_path=None)
-    assert settings.nudity_inference_resolution == 640
-    assert settings.nudity_model_path is None
-    custom = Settings(nudity_inference_resolution=320, nudity_model_path="/models/320n.onnx")
-    assert custom.nudity_inference_resolution == 320
-    assert custom.nudity_model_path == "/models/320n.onnx"
+    monkeypatch.setattr(service, "InferenceSession", session)
+    detector = service._CpuNudeDetector("/models/640m.onnx", service._INFERENCE_RESOLUTION)
+    assert observed == {
+        "model_path": "/models/640m.onnx",
+        "intra": 1,
+        "inter": 1,
+        "providers": ["CPUExecutionProvider"],
+    }
+    assert (detector.input_width, detector.input_height, detector.input_name) == (640, 640, "image")
 
 
 def test_missing_bundled_model_fails_startup_before_runtime_creation(monkeypatch, tmp_path):
     def unexpected_runtime(**kwargs):
         pytest.fail("A missing model must be rejected before constructing the ONNX runtime")
 
-    monkeypatch.setattr(service, "NudeDetector", unexpected_runtime)
+    monkeypatch.setattr(service, "_CpuNudeDetector", unexpected_runtime)
     monkeypatch.setattr(service, "_DEFAULT_MODEL_PATH", tmp_path / "missing.onnx")
     monkeypatch.setattr(service, "_detector", None)
     monkeypatch.setattr(service._settings, "nudity_model_path", None)
     with pytest.raises(RuntimeError, match="Nudity detection requires"):
         service.validate_runtime()
     assert service._detector is None
-
-
-def test_bundled_640m_rejects_wrong_resolution(monkeypatch, tmp_path):
-    path = tmp_path / "640m.onnx"
-    path.write_bytes(b"fake weights")
-    monkeypatch.setattr(service, "_DEFAULT_MODEL_PATH", path)
-    monkeypatch.setattr(service, "_detector", None)
-    monkeypatch.setattr(service._settings, "nudity_model_path", None)
-    monkeypatch.setattr(service._settings, "nudity_inference_resolution", 320)
-    with pytest.raises(RuntimeError, match="requires 640px"):
-        service._get_detector()
 
 
 def test_async_admission_limits_both_routes_without_starving_shared_threadpool(monkeypatch):
@@ -391,16 +362,22 @@ def test_async_admission_limits_both_routes_without_starving_shared_threadpool(m
     import httpx
 
     from sonakit.capabilities.image_nudity.models import DetectionResponse
+    from sonakit.core.resource_probe import MIB, ResourceSample
+    from sonakit.core.resources import Scheduler, _scheduler
 
     router_module = importlib.import_module("sonakit.capabilities.image_nudity.router")
-    monkeypatch.setattr(service._settings, "nudity_concurrency", 1)
-    monkeypatch.setattr(service._settings, "nudity_queue_timeout_seconds", 0.1)
+    monkeypatch.setattr(service._settings, "image_request_timeout_seconds", 0.3)
     release = threading.Event()
     active = 0
     peak_active = 0
     count_lock = threading.Lock()
 
+    class OneCpu:
+        def sample(self, _now):
+            return ResourceSample(1.0, 2048 * MIB, 1536 * MIB, 128, 128 * MIB)
+
     async def exercise():
+        _scheduler.set(Scheduler(OneCpu()))
         started = anyio.Event()
         completed = anyio.Event()
         first_responses = []
@@ -462,8 +439,7 @@ def test_async_admission_limits_both_routes_without_starving_shared_threadpool(m
                                     files={"file": ("source.png", image_bytes(), "image/png")},
                                 )
                             assert busy.status_code == 503
-                            assert busy.json()["code"] == "nudity_busy"
-                            assert service.nudity_admission_deadline.get() is None
+                            assert busy.json()["code"] == "resource_busy"
                         with anyio.fail_after(0.75):
                             probe_response = await async_client.get("/shared-threadpool-probe")
                         assert probe_response.json() == {"ready": True}
@@ -472,43 +448,19 @@ def test_async_admission_limits_both_routes_without_starving_shared_threadpool(m
                         release.set()
                     with anyio.fail_after(1):
                         await completed.wait()
-                assert first_responses[0].status_code == 200
+                assert first_responses[0].status_code == 504
+                assert first_responses[0].json()["code"] == "image_processing_timeout"
                 # Admission is returned after completion rather than stuck busy forever.
+                monkeypatch.setattr(get_settings(), "image_request_timeout_seconds", 2.0)
                 with anyio.fail_after(1):
                     recovered = await async_client.post(
                         "/api/v1/image/nudity/detect",
                         files={"file": ("source.png", image_bytes(), "image/png")},
                     )
                 assert recovered.status_code == 200
-                assert service.nudity_admission_deadline.get() is None
                 assert active == 0
         finally:
             release.set()
             shared_limiter.total_tokens = previous_tokens
 
     anyio.run(exercise)
-
-
-def test_shared_image_queue_uses_remaining_admission_budget(detector, monkeypatch):
-    from time import monotonic
-
-    image_gate = threading.BoundedSemaphore(1)
-    image_gate.acquire()
-    nudity_gate = threading.BoundedSemaphore(1)
-    monkeypatch.setattr(service, "image_processing_semaphore", image_gate)
-    monkeypatch.setattr(service, "nudity_processing_semaphore", nudity_gate)
-    monkeypatch.setattr(service._settings, "nudity_queue_timeout_seconds", 5.0)
-    started = monotonic()
-    token = service.nudity_admission_deadline.set(started + 0.01)
-    try:
-        with pytest.raises(CapabilityError) as error:
-            service.detect_image(image_bytes())
-        assert error.value.code == "nudity_busy"
-        assert monotonic() - started < 0.25
-        assert detector.images == []
-        assert nudity_gate.acquire(blocking=False)
-        nudity_gate.release()
-    finally:
-        service.nudity_admission_deadline.reset(token)
-        image_gate.release()
-    assert service.nudity_admission_deadline.get() is None

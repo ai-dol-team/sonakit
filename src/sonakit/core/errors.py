@@ -6,6 +6,8 @@ class CapabilityError(Exception):
     code: str
     detail: str
     status_code: int = 400
+    reason: str | None = None
+    retry_after: int | None = None
 
     def __str__(self) -> str:
         return self.detail
@@ -24,4 +26,3 @@ class ImageTooLargeError(CapabilityError):
 class UnsupportedImageFormatError(CapabilityError):
     def __init__(self, detail: str = "Only JPEG, PNG, and WebP images are supported.") -> None:
         super().__init__("unsupported_image_format", detail, 415)
-

@@ -1,69 +1,22 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from functools import partial
-from time import monotonic
-from typing import Annotated, TypeVar
+from typing import Annotated
 
-from anyio import CapacityLimiter, fail_after, to_thread
-from anyio.lowlevel import RunVar
-from fastapi import APIRouter, File, Form, UploadFile
+from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import Response
 
-from sonakit.core.config import get_settings
-from sonakit.core.errors import CapabilityError
 from sonakit.core.openapi import (
     IMAGE_BINARY_CONTENT,
     IMAGE_DIMENSION_HEADERS,
     IMAGE_ERROR_RESPONSES,
-    ErrorResponse,
 )
+from sonakit.media.jobs import IMAGE_RESOURCE_RESPONSES, read_image_file, run_image_work
 
 from .models import DetectionResponse, NudityClass
-from .service import censor_image, detect_image, nudity_admission_deadline
+from .service import censor_image, detect_image
 
 router = APIRouter()
-
-_Result = TypeVar("_Result")
-_limiters: RunVar[tuple[int, CapacityLimiter, CapacityLimiter]] = RunVar("nudity_limiters")
-
-
-async def _run_nudity_operation(operation: Callable[[], _Result]) -> _Result:
-    settings = get_settings()
-    limiters = _limiters.get(None)
-    if limiters is None or limiters[0] != settings.nudity_concurrency:
-        # RunVar scopes state to the current event loop, including separate TestClients.
-        limiters = (
-            settings.nudity_concurrency,
-            CapacityLimiter(settings.nudity_concurrency),
-            CapacityLimiter(settings.nudity_concurrency),
-        )
-        _limiters.set(limiters)
-    _, admission, workers = limiters
-
-    token = nudity_admission_deadline.set(monotonic() + settings.nudity_queue_timeout_seconds)
-    try:
-        try:
-            with fail_after(settings.nudity_queue_timeout_seconds):
-                await admission.acquire()
-        except TimeoutError as exc:
-            raise CapabilityError(
-                "nudity_busy",
-                "Nudity inference capacity is busy; retry later.",
-                503,
-            ) from exc
-
-        try:
-            # Wait asynchronously before borrowing a dedicated worker slot. Saturated inference
-            # requests must not exhaust the shared thread limiter used by other capabilities.
-            # Keep the admission token until the worker finishes, including on cancellation.
-            # AnyIO copies the absolute deadline into the worker's ContextVar context.
-            return await to_thread.run_sync(operation, limiter=workers)
-        finally:
-            admission.release()
-    finally:
-        nudity_admission_deadline.reset(token)
-
 
 MinScore = Annotated[
     float,
@@ -101,9 +54,10 @@ CensorClasses = Annotated[
 ]
 NUDITY_ERROR_RESPONSES = {
     **IMAGE_ERROR_RESPONSES,
+    **IMAGE_RESOURCE_RESPONSES,
     503: {
-        "model": ErrorResponse,
-        "description": "Inference capacity is busy or the model runtime is unavailable.",
+        **IMAGE_RESOURCE_RESPONSES[503],
+        "description": "Shared processing capacity or the model runtime is unavailable.",
     },
 }
 
@@ -121,13 +75,17 @@ NUDITY_ERROR_RESPONSES = {
     responses=NUDITY_ERROR_RESPONSES,
 )
 async def detect(
+    request: Request,
     file: Annotated[UploadFile, File(description="JPEG, PNG, or static WebP image")],
     min_score: MinScore = 0.5,
     classes: DetectionClasses = None,
-) -> DetectionResponse:
-    data = await file.read(get_settings().max_upload_bytes + 1)
-    return await _run_nudity_operation(
-        partial(detect_image, data, min_score=min_score, classes=classes),
+) -> DetectionResponse | Response:
+    data = await read_image_file(request, file)
+    return await run_image_work(
+        request,
+        data,
+        partial(detect_image, min_score=min_score, classes=classes),
+        kind="nudity_detect",
     )
 
 
@@ -158,14 +116,20 @@ async def detect(
     },
 )
 async def censor(
+    request: Request,
     file: Annotated[UploadFile, File(description="JPEG, PNG, or static WebP image")],
     min_score: MinScore = 0.5,
     classes: CensorClasses = None,
 ) -> Response:
-    data = await file.read(get_settings().max_upload_bytes + 1)
-    result = await _run_nudity_operation(
-        partial(censor_image, data, min_score=min_score, classes=classes),
+    data = await read_image_file(request, file)
+    result = await run_image_work(
+        request,
+        data,
+        partial(censor_image, min_score=min_score, classes=classes),
+        kind="nudity_censor",
     )
+    if isinstance(result, Response):
+        return result
     return Response(
         content=result.content,
         media_type=result.output_format.media_type,

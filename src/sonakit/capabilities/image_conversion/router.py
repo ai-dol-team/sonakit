@@ -1,17 +1,17 @@
 from __future__ import annotations
 
+from functools import partial
 from typing import Annotated
 
-from anyio import to_thread
-from fastapi import APIRouter, File, Form, UploadFile
+from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import Response
 
-from sonakit.core.config import get_settings
 from sonakit.core.openapi import (
     IMAGE_BINARY_CONTENT,
     IMAGE_DIMENSION_HEADERS,
     IMAGE_ERROR_RESPONSES,
 )
+from sonakit.media.jobs import IMAGE_RESOURCE_RESPONSES, read_image_file, run_image_work
 
 from .models import ConversionOptions, TargetFormat
 from .service import convert_image
@@ -38,9 +38,11 @@ router = APIRouter()
             },
         },
         **IMAGE_ERROR_RESPONSES,
+        **IMAGE_RESOURCE_RESPONSES,
     },
 )
 async def convert(
+    request: Request,
     file: Annotated[UploadFile, File(description="JPEG, PNG, or static WebP image")],
     target_format: Annotated[TargetFormat, Form(description="jpeg, png, or webp")],
     quality: Annotated[int, Form(ge=1, le=100, description="JPEG/WebP quality.")] = 90,
@@ -52,14 +54,17 @@ async def convert(
         ),
     ] = "#FFFFFF",
 ) -> Response:
-    settings = get_settings()
-    data = await file.read(settings.max_upload_bytes + 1)
+    data = await read_image_file(request, file)
     options = ConversionOptions(
         target_format=target_format,
         quality=quality,
         background_color=background_color,
     )
-    result = await to_thread.run_sync(convert_image, data, options)
+    result = await run_image_work(
+        request, data, partial(convert_image, options=options), kind="image_conversion"
+    )
+    if isinstance(result, Response):
+        return result
 
     headers = {
         "Content-Disposition": f'inline; filename="converted.{result.output_format.extension}"',

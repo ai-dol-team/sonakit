@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw, ImageFont, features
 
 from sonakit.capabilities.image_watermark.models import WatermarkLayout, WatermarkPosition
 from sonakit.core.errors import CapabilityError
-from sonakit.media.images import decode_image, encode_image, image_processing_semaphore
+from sonakit.media.images import PreparedImage, decode_image, encode_image
 
 _FONT_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
 _FONT_FILES: dict[str, dict[int, str]] = {
@@ -88,6 +88,10 @@ class WatermarkResult:
     text_length: int
     duration_ms: float
 
+    @property
+    def content(self) -> bytes:
+        return self.image_bytes
+
 
 @dataclass(frozen=True, slots=True)
 class _TextLayout:
@@ -110,32 +114,33 @@ def validate_runtime() -> None:
                 raise RuntimeError(f"Watermark font has no Unicode cmap: {filename}")
 
 
-def apply_watermark(image_bytes: bytes, options: WatermarkOptions) -> WatermarkResult:
+def apply_watermark(
+    image_bytes: bytes | PreparedImage, options: WatermarkOptions
+) -> WatermarkResult:
     started_at = perf_counter()
     _validate_options(options)
     text = _normalize_text(options.text)
     script, font_key = _resolve_font(text)
 
-    with image_processing_semaphore:
-        decoded = decode_image(image_bytes)
-        if options.layout == WatermarkLayout.TILED:
-            rendered, actual_font_size, watermark_count = _render_tiled_watermark(
-                decoded.image,
-                had_alpha=decoded.had_alpha,
-                text=text,
-                font_key=font_key,
-                options=options,
-            )
-        else:
-            rendered, actual_font_size = _render_single_watermark(
-                decoded.image,
-                had_alpha=decoded.had_alpha,
-                text=text,
-                font_key=font_key,
-                options=options,
-            )
-            watermark_count = 1
-        encoded = encode_image(rendered, decoded.source_format, quality=90, optimize=True)
+    decoded = decode_image(image_bytes)
+    if options.layout == WatermarkLayout.TILED:
+        rendered, actual_font_size, watermark_count = _render_tiled_watermark(
+            decoded.image,
+            had_alpha=decoded.had_alpha,
+            text=text,
+            font_key=font_key,
+            options=options,
+        )
+    else:
+        rendered, actual_font_size = _render_single_watermark(
+            decoded.image,
+            had_alpha=decoded.had_alpha,
+            text=text,
+            font_key=font_key,
+            options=options,
+        )
+        watermark_count = 1
+    encoded = encode_image(rendered, decoded.source_format, quality=90, optimize=True)
 
     return WatermarkResult(
         image_bytes=encoded,
@@ -290,9 +295,7 @@ def _render_single_watermark(
     short_edge = min(width, height)
     requested_size = options.font_size
     margin = (
-        options.margin
-        if options.margin is not None
-        else max(8, min(64, round(short_edge * 0.03)))
+        options.margin if options.margin is not None else max(8, min(64, round(short_edge * 0.03)))
     )
     if margin * 2 >= width or margin * 2 >= height:
         raise WatermarkError("Watermark margin leaves no drawable image area.")
@@ -346,9 +349,8 @@ def _render_tiled_watermark(
 
     for candidate_size in range(requested_size, _MIN_FONT_SIZE - 1, -1):
         candidate = _render_text_patch(text, font_key, candidate_size, options)
-        if (
-            candidate.width <= min(width, options.tile_width)
-            and candidate.height <= min(height, options.tile_height)
+        if candidate.width <= min(width, options.tile_width) and candidate.height <= min(
+            height, options.tile_height
         ):
             rotated_text = candidate
             actual_font_size = candidate_size
@@ -501,9 +503,7 @@ def _position_bbox(
     offset_y: int,
 ) -> tuple[float, float]:
     horizontal = (
-        position.value.rsplit("_", 1)[-1]
-        if position is not WatermarkPosition.CENTER
-        else "center"
+        position.value.rsplit("_", 1)[-1] if position is not WatermarkPosition.CENTER else "center"
     )
     if position in {WatermarkPosition.CENTER_LEFT, WatermarkPosition.CENTER_RIGHT}:
         vertical = "center"

@@ -7,6 +7,7 @@ class ErrorResponse(BaseModel):
     code: str = Field(examples=["invalid_image"])
     detail: str | list[dict[str, Any]]
     request_id: str = Field(examples=["4bf92f35-77b3-4daa-b3ce-929d0e0e4736"])
+    reason: str | None = Field(default=None, description="Optional machine-readable error reason.")
 
 
 IMAGE_BINARY_CONTENT = {

@@ -62,8 +62,6 @@ FROM python:${PYTHON_VERSION}-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH=/app/.venv/bin:${PATH} \
-    GUNICORN_WORKERS=1 \
-    SONAKIT_NUDITY_CONCURRENCY=1 \
     HF_HUB_OFFLINE=1 \
     HF_HUB_DISABLE_TELEMETRY=1 \
     TRANSFORMERS_OFFLINE=1 \
@@ -100,4 +98,4 @@ EXPOSE 62793
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:62793/api/v1/health', timeout=3).read()"]
 
-CMD ["sh", "-c", "exec gunicorn sonakit.app:app --bind 0.0.0.0:62793 --workers ${GUNICORN_WORKERS} --worker-class uvicorn.workers.UvicornWorker --timeout ${GUNICORN_TIMEOUT} --access-logfile - --error-logfile -"]
+CMD ["sh", "-c", "exec gunicorn sonakit.app:app --bind 0.0.0.0:62793 --workers 1 --worker-class uvicorn.workers.UvicornWorker --timeout ${GUNICORN_TIMEOUT} --access-logfile - --error-logfile -"]

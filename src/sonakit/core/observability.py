@@ -17,7 +17,7 @@ def serialize_exception(exc: BaseException, seen: set[int] | None = None) -> dic
     if id(exc) in seen:
         return {"type": type(exc).__name__, "message": "[Circular cause]", "stack": ""}
     seen.add(id(exc))
-    cause = exc.__cause__ or exc.__context__
+    cause = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
     return {
         "type": type(exc).__name__,
         "message": str(exc),

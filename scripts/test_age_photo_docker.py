@@ -6,7 +6,6 @@ import argparse
 import http.client
 import json
 import math
-import os
 import threading
 import time
 from collections import Counter
@@ -164,7 +163,6 @@ if __name__ == "__main__":
     with Image.open(args.fixture) as source:
         fixture = source.convert("RGB")
     if args.benchmark:
-        assert os.environ.get("GUNICORN_WORKERS", "1") == "1"
         with server(SONAKIT_LOG_LEVEL="INFO") as url:
             benchmark(url, encode(fixture, "JPEG"), (args.photos / "pug.heic").read_bytes())
     else:

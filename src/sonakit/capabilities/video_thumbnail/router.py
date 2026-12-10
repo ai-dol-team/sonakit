@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
 from sonakit.capabilities.video_thumbnail.models import VideoThumbnailRequest
 from sonakit.capabilities.video_thumbnail.service import VideoThumbnailService, validate_runtime
 from sonakit.core.capabilities import CapabilityModule
 from sonakit.core.openapi import ErrorResponse
+from sonakit.core.resources import run_until_disconnect
 
 router = APIRouter()
 video_thumbnail_service = VideoThumbnailService()
@@ -31,24 +32,32 @@ _THUMBNAIL_HEADERS = {
     "/thumbnail",
     response_class=Response,
     summary="Extract a video cover frame",
-    description="Extract one JPEG frame from a server-accessible HTTP(S) video URL.",
+    description="Stage a bounded HTTP(S) video locally and extract one JPEG frame.",
     responses={
         200: {
             "description": "JPEG thumbnail image.",
             "content": {"image/jpeg": {"schema": {"type": "string", "format": "binary"}}},
             "headers": _THUMBNAIL_HEADERS,
         },
+        413: {"model": ErrorResponse, "description": "The source exceeds the download size limit."},
         422: {
             "model": ErrorResponse,
             "description": "Video URL or extraction parameters are invalid.",
         },
         502: {"model": ErrorResponse, "description": "The remote video could not be processed."},
-        503: {"model": ErrorResponse, "description": "ffmpeg or ffprobe is unavailable."},
-        504: {"model": ErrorResponse, "description": "Video probing or extraction timed out."},
+        503: {
+            "model": ErrorResponse,
+            "description": "Insufficient resources or unavailable processor.",
+        },
+        504: {"model": ErrorResponse, "description": "The video deadline expired."},
     },
 )
-async def create_thumbnail(request: VideoThumbnailRequest) -> Response:
-    result = await video_thumbnail_service.create_thumbnail(request)
+async def create_thumbnail(request: Request, options: VideoThumbnailRequest) -> Response:
+    result = await run_until_disconnect(
+        request, lambda: video_thumbnail_service.create_thumbnail(options, http_request=request)
+    )
+    if isinstance(result, Response):
+        return result
     return Response(
         content=result.content,
         media_type="image/jpeg",

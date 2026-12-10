@@ -7,9 +7,9 @@ from PIL import Image
 
 from sonakit.media.images import (
     ImageFormat,
+    PreparedImage,
     decode_image,
     encode_image,
-    image_processing_semaphore,
 )
 
 from .models import CompressionOptions
@@ -34,29 +34,28 @@ class CompressedImage:
         return self.output_bytes / self.source_bytes
 
 
-def compress_image(data: bytes, options: CompressionOptions) -> CompressedImage:
-    with image_processing_semaphore:
-        decoded = decode_image(data)
-        image = decoded.image
-        width, height = image.size
+def compress_image(data: bytes | PreparedImage, options: CompressionOptions) -> CompressedImage:
+    decoded = decode_image(data)
+    image = decoded.image
+    width, height = image.size
 
-        if decoded.source_format == ImageFormat.PNG and options.png_colors is not None:
-            image = _quantize_png(image, options.png_colors, decoded.had_alpha)
+    if decoded.source_format == ImageFormat.PNG and options.png_colors is not None:
+        image = _quantize_png(image, options.png_colors, decoded.had_alpha)
 
-        output = encode_image(
-            image,
-            decoded.source_format,
-            quality=options.quality,
-            optimize=options.optimize,
-            progressive=options.progressive and decoded.source_format == ImageFormat.JPEG,
-        )
+    output = encode_image(
+        image,
+        decoded.source_format,
+        quality=options.quality,
+        optimize=options.optimize,
+        progressive=options.progressive and decoded.source_format == ImageFormat.JPEG,
+    )
 
     result = CompressedImage(
         content=output,
         width=width,
         height=height,
         source_format=decoded.source_format,
-        source_bytes=len(data),
+        source_bytes=len(data) if isinstance(data, bytes) else data.encoded_size,
     )
     logger.info(
         "image_compression_completed source_format=%s width=%d height=%d "

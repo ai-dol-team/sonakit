@@ -14,11 +14,9 @@ import os
 import socket
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
@@ -172,9 +170,6 @@ def run(fixture: Path):
     group = Image.new("RGB", (1600, 512), "gray")
     group.paste(photo, (0, 0))
     group.paste(photo, (1024, 0))
-    adjacent = Image.new("RGB", (1024, 512), "gray")
-    adjacent.paste(photo, (0, 0))
-    adjacent.paste(photo, (512, 0))
 
     with server() as base:
         for image_format in ("PNG", "JPEG", "WEBP"):
@@ -241,42 +236,14 @@ def run(fixture: Path):
         assert "multipart/form-data" in operation["requestBody"]["content"]
         passed("openapi_contract")
 
-    with server(SONAKIT_AGE_MAX_FACES="1", SONAKIT_AGE_MAX_TILES="1") as base:
-        for name, image, reason in (
-            ("face_limit", adjacent, "face_limit_exceeded"),
-            ("tile_limit", group, "detection_budget_exceeded"),
-        ):
-            data = validate_success(post(base, encode(image)), image.size)
-            assert data["analysis_complete"] is False and reason in data["reasons"], data
-            assert data["status"] != "no_minor_detected", data
-            passed(f"{name}_never_clears_image")
-
-    with server(SONAKIT_AGE_PROCESSING_TIMEOUT_SECONDS="0.1") as base:
-        data = validate_success(post(base, encode(group)), group.size)
-        assert not data["analysis_complete"] and "processing_budget_exceeded" in data["reasons"], (
-            data
-        )
-        assert data["status"] != "no_minor_detected"
-        passed("processing_budget_never_clears_image")
-
-    with server(SONAKIT_AGE_QUEUE_TIMEOUT_SECONDS="0.1") as base:
-        barrier = threading.Barrier(4)
-        payload = encode(group)
-
-        def simultaneous_request(_):
-            barrier.wait(timeout=5)
-            return post(base, payload)
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            replies = list(pool.map(simultaneous_request, range(4)))
-        busy = [reply for reply in replies if reply[0] == 503]
-        success = [reply for reply in replies if reply[0] == 200]
-        assert busy and success, [reply[0] for reply in replies]
-        assert len(busy) + len(success) == len(replies)
-        for reply in busy:
-            expect_error(reply, 503, "age_busy")
-        validate_success(post(base, encode(photo)), photo.size, expected_faces=1)
-        passed("concurrent_queue_503_and_recovery")
+    with server(SONAKIT_IMAGE_REQUEST_TIMEOUT_SECONDS="0.2") as base:
+        reply = post(base, encode(group))
+        if reply[0] == 200:
+            assert not reply[1]["analysis_complete"], reply
+            assert "processing_budget_exceeded" in reply[1]["reasons"]
+        else:
+            expect_error(reply, 503, "resource_busy")
+        passed("short_deadline_never_reports_complete_analysis")
 
     environment = {
         **os.environ,

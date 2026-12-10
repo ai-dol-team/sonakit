@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+from functools import partial
 from typing import Annotated
 
-import anyio
-from fastapi import APIRouter, File, UploadFile
+from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import Response
 
 from sonakit.capabilities.qr_code.models import (
@@ -11,8 +11,9 @@ from sonakit.capabilities.qr_code.models import (
     RecognizeQrCodeResponse,
 )
 from sonakit.capabilities.qr_code.service import generate_qr_code, recognize_qr_codes
-from sonakit.core.config import get_settings
 from sonakit.core.openapi import IMAGE_DIMENSION_HEADERS, IMAGE_ERROR_RESPONSES, ErrorResponse
+from sonakit.core.resources import run_until_disconnect, run_work
+from sonakit.media.jobs import IMAGE_RESOURCE_RESPONSES, read_image_file, run_image_work
 
 router = APIRouter()
 
@@ -29,11 +30,26 @@ router = APIRouter()
         },
         400: {"model": ErrorResponse, "description": "Text does not fit a QR code."},
         422: {"model": ErrorResponse, "description": "JSON parameters failed validation."},
+        **IMAGE_RESOURCE_RESPONSES,
     },
     summary="Generate a QR code",
 )
-async def generate(request: GenerateQrCodeRequest) -> Response:
-    result = await anyio.to_thread.run_sync(generate_qr_code, request)
+async def generate(request: Request, options: GenerateQrCodeRequest) -> Response:
+    # QR version 40 has 177 modules per side, excluding the configured border.
+    side = (177 + 2 * options.border) * options.box_size
+    result = await run_until_disconnect(
+        request,
+        partial(
+            run_work,
+            request,
+            partial(generate_qr_code, options),
+            kind="qr_generate",
+            memory=96 * 1024**2 + 16 * side**2,
+            require_on_time=True,
+        ),
+    )
+    if isinstance(result, Response):
+        return result
     return Response(
         content=result.content,
         media_type="image/png",
@@ -50,12 +66,14 @@ async def generate(request: GenerateQrCodeRequest) -> Response:
     response_model=RecognizeQrCodeResponse,
     summary="Recognize QR codes in an image",
     description="Recognize one or more QR codes and return decoded text with corner coordinates.",
-    responses=IMAGE_ERROR_RESPONSES,
+    responses={**IMAGE_ERROR_RESPONSES, **IMAGE_RESOURCE_RESPONSES},
 )
 async def recognize(
+    request: Request,
     file: Annotated[UploadFile, File(description="JPEG, PNG, or static WebP image")],
-) -> RecognizeQrCodeResponse:
-    max_bytes = get_settings().max_upload_bytes
-    data = await file.read(max_bytes + 1)
-    codes = await anyio.to_thread.run_sync(recognize_qr_codes, data)
+) -> RecognizeQrCodeResponse | Response:
+    data = await read_image_file(request, file)
+    codes = await run_image_work(request, data, recognize_qr_codes, kind="qr_recognize")
+    if isinstance(codes, Response):
+        return codes
     return RecognizeQrCodeResponse(count=len(codes), codes=codes)

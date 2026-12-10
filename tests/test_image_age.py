@@ -28,6 +28,7 @@ from sonakit.capabilities.image_age.provider import (
     verify_sources,
 )
 from sonakit.core.errors import CapabilityError
+from sonakit.core.resources import get_scheduler
 
 
 def image_bytes():
@@ -291,8 +292,7 @@ def test_api_and_image_error_contract(provider):
 
 def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch):
     router = importlib.import_module("sonakit.capabilities.image_age.router")
-    monkeypatch.setattr(service._settings, "age_concurrency", 1)
-    monkeypatch.setattr(service._settings, "age_queue_timeout_seconds", 0.1)
+    monkeypatch.setattr(service._settings, "image_request_timeout_seconds", 2.0)
     release = threading.Event()
     app = age_app()
 
@@ -304,7 +304,7 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
         started = anyio.Event()
         result = service.detect_image(image_bytes())
 
-        def block(*args):
+        def block(*args, **kwargs):
             anyio.from_thread.run_sync(started.set)
             assert release.wait(3)
             return result
@@ -329,11 +329,15 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
                     try:
                         with anyio.fail_after(1):
                             await started.wait()
-                        busy = await client.post(
-                            "/api/v1/image/age/detect", files={"file": ("x.png", image_bytes())}
-                        )
+                        with monkeypatch.context() as contention:
+                            contention.setattr(
+                                service._settings, "image_request_timeout_seconds", 0.3
+                            )
+                            busy = await client.post(
+                                "/api/v1/image/age/detect", files={"file": ("x.png", image_bytes())}
+                            )
                         assert busy.status_code == 503
-                        assert busy.json()["code"] == "age_busy"
+                        assert busy.json()["code"] == "resource_busy"
                         body_read = False
 
                         async def invalid_body():
@@ -361,8 +365,7 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
 
 
 def test_slow_upload_does_not_block_inference_and_releases_upload_slot(provider, monkeypatch):
-    monkeypatch.setattr(service._settings, "age_upload_timeout_seconds", 0.2)
-    monkeypatch.setattr(service._settings, "age_upload_concurrency", 2)
+    monkeypatch.setattr(service._settings, "image_request_timeout_seconds", 0.5)
 
     async def exercise():
         started = anyio.Event()
@@ -408,7 +411,6 @@ def test_slow_upload_does_not_block_inference_and_releases_upload_slot(provider,
 
 def test_disconnected_queued_request_releases_its_buffer_without_inference(provider, monkeypatch):
     router = importlib.import_module("sonakit.capabilities.image_age.router")
-    monkeypatch.setattr(service._settings, "age_concurrency", 1)
     payload = image_bytes()
     prefix = b'--photo\r\nContent-Disposition: form-data; name="file"; filename="test.png"\r\n\r\n'
     body = prefix + payload + b"\r\n--photo--\r\n"
@@ -421,7 +423,7 @@ def test_disconnected_queued_request_releases_its_buffer_without_inference(provi
         response_finished = anyio.Event()
         calls = []
 
-        def detect(*args):
+        def detect(*args, **kwargs):
             calls.append(1)
             anyio.from_thread.run_sync(active.set)
             anyio.from_thread.run(release.wait)
@@ -458,13 +460,13 @@ def test_disconnected_queued_request_releases_its_buffer_without_inference(provi
                 tasks.start_soon(send_request, anyio.Event(), 200)
                 try:
                     await active.wait()
-                    scheduler = router._admission.get()
+                    scheduler = get_scheduler()
                     tasks.start_soon(send_request, disconnected, 499)
-                    while not scheduler._queue:
+                    while not scheduler._waiting:
                         await anyio.sleep(0.01)
                     disconnected.set()
                     await response_finished.wait()
-                    assert scheduler._pending_bytes == 0
+                    assert not scheduler._waiting
                     assert len(calls) == 1
                 finally:
                     release.set()

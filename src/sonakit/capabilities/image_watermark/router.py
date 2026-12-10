@@ -1,8 +1,8 @@
 import logging
+from functools import partial
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, File, Form, Response, UploadFile
-from starlette.concurrency import run_in_threadpool
+from fastapi import APIRouter, File, Form, Request, Response, UploadFile
 
 from sonakit.capabilities.image_watermark.models import WatermarkLayout, WatermarkPosition
 from sonakit.capabilities.image_watermark.service import (
@@ -11,17 +11,15 @@ from sonakit.capabilities.image_watermark.service import (
     validate_runtime,
 )
 from sonakit.core.capabilities import CapabilityModule
-from sonakit.core.config import get_settings
-from sonakit.core.errors import ImageTooLargeError
 from sonakit.core.openapi import (
     IMAGE_BINARY_CONTENT,
     IMAGE_DIMENSION_HEADERS,
     IMAGE_ERROR_RESPONSES,
 )
+from sonakit.media.jobs import IMAGE_RESOURCE_RESPONSES, read_image_file, run_image_work
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-settings = get_settings()
 _HEX_COLOR = r"^#[0-9A-Fa-f]{6}$"
 
 
@@ -58,9 +56,11 @@ _HEX_COLOR = r"^#[0-9A-Fa-f]{6}$"
             },
         },
         **IMAGE_ERROR_RESPONSES,
+        **IMAGE_RESOURCE_RESPONSES,
     },
 )
 async def create_watermark(
+    request: Request,
     file: Annotated[UploadFile, File(description="JPEG, PNG, or static WebP image")],
     text: Annotated[
         str,
@@ -80,9 +80,7 @@ async def create_watermark(
     position: Annotated[
         WatermarkPosition,
         Form(description="Nine-grid anchor used only when layout=single."),
-    ] = (
-        WatermarkPosition.BOTTOM_RIGHT
-    ),
+    ] = (WatermarkPosition.BOTTOM_RIGHT),
     font_size: Annotated[
         int,
         Form(ge=8, le=512, description="Requested font size in pixels."),
@@ -135,11 +133,7 @@ async def create_watermark(
         Form(ge=0, le=32, description="Stroke width in pixels; zero disables the stroke."),
     ] = 0,
 ) -> Response:
-    contents = await file.read(settings.max_upload_bytes + 1)
-    if len(contents) > settings.max_upload_bytes:
-        raise ImageTooLargeError(
-            f"The uploaded file exceeds the {settings.max_upload_bytes // (1024 * 1024)} MiB limit."
-        )
+    contents = await read_image_file(request, file)
 
     options = WatermarkOptions(
         text=text,
@@ -159,7 +153,11 @@ async def create_watermark(
         stroke_color=stroke_color,
         stroke_width=stroke_width,
     )
-    result = await run_in_threadpool(apply_watermark, contents, options)
+    result = await run_image_work(
+        request, contents, partial(apply_watermark, options=options), kind="image_watermark"
+    )
+    if isinstance(result, Response):
+        return result
     logger.info(
         "event=image.watermark.completed source_format=%s width=%d height=%d text_length=%d "
         "script=%s font_size=%d font_weight=%d layout=%s watermark_count=%d "

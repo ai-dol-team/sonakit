@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import threading
 from pathlib import Path
 from time import monotonic
@@ -18,6 +19,8 @@ from .provider import ASSETS, MODEL_VERSION, FaceScan, LocalAgeProvider, quality
 _settings = get_settings()
 _provider: LocalAgeProvider | None = None
 _provider_lock = threading.Lock()
+MAX_FACES = 32
+MAX_TILES = 20
 logger = structlog.get_logger(__name__)
 POLICY_VERSION = "mivolo-v2-face-only-heuristic-v1-minor16-adult25-quality64"
 
@@ -53,10 +56,10 @@ def classify(age: float, policy: AgePolicy = DEFAULT_POLICY) -> tuple[AgeStatus,
 
 
 def detect_image(
-    data: bytes | PreparedImage, *, policy: AgePolicy = DEFAULT_POLICY
+    data: bytes | PreparedImage, *, policy: AgePolicy = DEFAULT_POLICY, deadline: float = math.inf
 ) -> AgeDetectionResponse:
     started = monotonic()
-    deadline = started + _settings.age_processing_timeout_seconds
+    deadline = min(deadline, started + _settings.image_request_timeout_seconds)
     try:
         decoded = decode_image(data, allowed=AGE_PHOTO_FORMATS)
     except MemoryError:
@@ -94,8 +97,8 @@ def detect_image(
         if provider is not None and rgb is not None and monotonic() < deadline:
             scan = provider.scan(
                 rgb,
-                max_faces=_settings.age_max_faces,
-                max_tiles=_settings.age_max_tiles,
+                max_faces=MAX_FACES,
+                max_tiles=MAX_TILES,
                 deadline=deadline,
             )
         reasons = list(scan.reasons)

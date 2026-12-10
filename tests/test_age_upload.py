@@ -84,7 +84,6 @@ def test_empty_valid_multipart_has_missing_file_422():
         [(FILE_HEADER, b"a"), (FILE_HEADER, b"b")],
         [(FILE_HEADER, b"a"), (b'Content-Disposition: form-data; name="other"', b"b")],
         [(b'Content-Disposition: form-data; name="other"; filename="x"', b"a")],
-        [(b'Content-Disposition: form-data; name="file"', b"a")],
         [(b"Content-Type: image/png", b"a")],
         [(FILE_HEADER + b"\r\n" + FILE_HEADER, b"a")],
     ],
@@ -93,6 +92,10 @@ def test_invalid_or_multiple_form_parts_are_rejected(parts):
     with pytest.raises(CapabilityError) as error:
         read(multipart(parts))
     assert (error.value.code, error.value.status_code) == ("invalid_upload", 400)
+
+
+def test_file_part_does_not_require_a_filename():
+    assert read(multipart([(b'Content-Disposition: form-data; name="file"', b"a")])) == b"a"
 
 
 @pytest.mark.parametrize(

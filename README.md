@@ -242,26 +242,38 @@ uv run python scripts/download_nudity_model.py
 
 脚本下载到源码中的模型资源目录；本地 editable 安装可直接使用该文件。再次运行脚本时，已有模型通过大小与 SHA-256 校验后直接复用。模型文件不提交 Git，也不进入本地 Docker 构建上下文；镜像使用独立模型阶段生成的权重。模型未准备完成时不会在启动或请求阶段自动下载，而是启动失败。
 
-需要替换默认权重时，可通过 `SONAKIT_NUDITY_MODEL_PATH` 指向自行准备的模型，并让 `SONAKIT_NUDITY_INFERENCE_RESOLUTION` 与权重匹配（`640` 或 `320`）。例如挂载其他 640 模型：
+需要替换默认权重时，可通过 `SONAKIT_NUDITY_MODEL_PATH` 指向自行准备的模型，自定义权重使用与当前策略匹配的 640 px 输入。例如挂载其他 640 模型：
 
 ```bash
 docker run --rm -p 62793:62793 \
   --mount type=bind,src=/absolute/path/to/640m.onnx,dst=/models/640m.onnx,readonly \
   -e SONAKIT_NUDITY_MODEL_PATH=/models/640m.onnx \
-  -e SONAKIT_NUDITY_INFERENCE_RESOLUTION=640 \
   sonakit:local
 ```
 
-`SONAKIT_NUDITY_QUEUE_TIMEOUT_SECONDS` 只限制等待处理名额的时间，不中止已经开始的模型推理。等待超时返回 `503 / nudity_busy`；运行时不可用返回 `503 / nudity_unavailable`；推理异常返回 `503 / nudity_inference_failed`，不会伪装成空检测结果。
 
 上游仓库的 [`LICENSE`](https://github.com/notAI-tech/NudeNet/blob/v3/LICENSE) 和 `LICENSE.md` 为 AGPL-3.0 文本，但 [`setup.py`](https://github.com/notAI-tech/NudeNet/blob/v3/setup.py) 标注 MIT。对外提供服务或分发镜像前，需要确认上游代码与模型权重的适用许可；不能仅根据包元数据认定其为 MIT。
 
 ## 图片年龄检测
 
-`POST /api/v1/image/age/detect`，使用 `multipart/form-data` 上传 `file`，返回 JSON。
-固定使用 **YuNet + 官方 MiVOLO v2**，CPU FP32、本地离线、人脸输入模式。
+`POST /api/v1/image/age/detect` 接收一张照片并返回 JSON。
+固定使用 **YuNet + 官方 MiVOLO v2**，在本机进行 CPU FP32 人脸推理。
 按文件实际内容识别 **JPEG、PNG、静态 WebP、静态 HEIC/HEIF**，可直接上传手机相册原图。
 HEIC/HEIF 支持本镜像的 libheif/HEVC 解码器能打开的单张主图。其它图片接口的输入和输出格式见各自契约。
+
+| 请求 Content-Type | 请求体 |
+| --- | --- |
+| `multipart/form-data` | 一个名为 `file` 的二进制部件，可省略文件名 |
+| `application/octet-stream`、`image/jpeg`、`image/png`、`image/webp`、`image/heic`、`image/heif` | 图片原始字节 |
+| `application/json` | `{"source":{"type":"base64","data":"..."}}`，其中 `data` 为标准带填充的 Base64 |
+| `application/json` | `{"source":{"type":"url","url":"https://example.org/photo.jpg"}}` |
+
+四种来源共用图片字节、像素和边长上限。Base64 的 20 MiB 图片使用最多 27,962,028 字节
+的编码数据，JSON 额外有 4 KiB 开销预算。请求使用未压缩的 HTTP 请求体。
+URL 可指向任意符合网络边界的公网域名或公网 IP。下载使用直连 HTTPS 443，并校验证书、
+主机名及实际连接地址。服务拒绝非公网地址、重定向、带凭证的 URL 及 HTTP 内容编码，
+下载禁用 Cookie 和环境代理。签名 URL 的路径和查询编码会保留。
+部署可通过出站网络策略进一步隔离内部路由。日志省略完整 URL、签名参数和图片字节。
 
 ```bash
 curl --fail-with-body -X POST http://localhost:62793/api/v1/image/age/detect \
@@ -392,39 +404,31 @@ docker run --rm -p 62793:62793 sonakit:local
 
 Docker 镜像设置 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1` 和禁用 HF telemetry。
 所有人脸检测、质量检查和年龄估计在本地执行，不把图片发送到第三方或云端 API。
-年龄接口使用独立的上传名额，通过公开 multipart 解析器 API 在内存流式解析，
-不使用默认 UploadFile 临时文件。只允许一个 `file` 字段，文件最多 20 MiB，额外 multipart
-开销最多 64 KiB，单个 part 的原始头部最多 8 KiB。上传默认 30 秒超时，返回
-`408 / age_upload_timeout` 并释放名额；推理过程中不把图片、裁剪或年龄写入应用日志或持久化文件。
+年龄接口通过共享 I/O 预算接收数据。multipart 请求在内存中流式读取一个 `file`
+部件。文件最多 20 MiB，额外 multipart 开销最多 64 KiB，单个 part 的原始头部最多
+8 KiB。上传受请求总时限和读空闲保护约束，超时返回 `408` 并释放资源。
+推理过程中不把图片、裁剪或年龄写入应用日志或持久化文件。
 如需挂载同一组固定权重，可设置 `SONAKIT_AGE_MODEL_DIR=/models/age`；目录内仍必须通过
 相同清单校验。每个 worker 加载一套模型并预热。
 
-上传结束后，服务先探测主图与方向修正后的尺寸，再进入推理调度器。等待中的图片默认最多
-8 张且合计不超过 40 MiB。年龄检测使用自己的推理调度器，从容器的可用内存中按像素数
-为每张图预留解码空间，取得名额后执行一次像素解码。
-容器已用内存包含常驻模型。调度器另外保留 128 MiB 余量，并为每张在途图预留压缩数据、
-128 MiB 工作空间和像素缓冲。普通图按每像素 24 字节估算，带透明通道或高位深的图按
-32 字节。Linux cgroup 实测结果用于评估这些预算。
+上传完成后先探测图片尺寸，再按压缩字节数、像素、位深与透明通道申请内存。
+普通图片、年龄检测、裸露检测和视频抽帧使用共享调度器。上传和下载占用 I/O 预算，
+解码及推理占用计算与内存预算。容器通过 CPU 和内存配额确定单副本容量，Gunicorn
+固定单 worker。资源读数失效时采用串行计算和有界的内存预算。
 
-默认从 1 个推理名额启动。单 worker 的 Linux 部署在能读取 cgroup v2 资源指标时，
-如有持续排队且 CPU、内存和处理耗时允许，可自动升至 2 个名额。
-资源或延迟出现压力时降回 1，已开始的任务继续执行。资源指标不可读，或
-`GUNICORN_WORKERS` / `WEB_CONCURRENCY` 声明了多个 worker 时，自动模式保持每 worker
-1 个名额，并按声明的 worker 数量平分 cgroup 可用内存。自定义启动命令应声明实际
-worker 数，也可使用每容器一个 worker。可设置 `SONAKIT_AGE_CONCURRENCY` 固定每
-worker 的推理名额。
-
-上传名额已满、队列已满或等待超时、解码内存预算不足时返回 `503 / age_busy`。
-运行时不可用返回 `503 / age_unavailable`；
-推理异常或无效输出返回 `503 / age_inference_failed`。故障不返回成功的空检测。
-`SONAKIT_AGE_PROCESSING_TIMEOUT_SECONDS` 覆盖解码、人脸检测、质量检查和估龄。
-每阶段及原生调用返回时检查时间，预算用尽附带 `processing_budget_exceeded` 和
-`analysis_complete=false`，即使没有检出人脸也一样。正在执行的原生工作完成后释放名额。
+图片入口使用 `SONAKIT_IMAGE_REQUEST_TIMEOUT_SECONDS` 建立绝对截止时间，覆盖上传、
+取源、排队、探测与处理。队列或当前资源不足时返回 `503 / resource_busy`，`reason`
+标识拒绝原因。临时过载附带 `Retry-After`。已开始的原生工作结束后释放额度。
+普通图片和二维码处理中，原生调用返回时已超过时限会得到 `504 / image_processing_timeout`。
+年龄分析已开始且用尽处理时间时，返回 `processing_budget_exceeded` 和
+`analysis_complete=false`。URL 取源超时返回 `504 / image_url_timeout`，重定向或
+远端响应错误返回 `502 / image_url_fetch_failed`，下载字节超限返回 `413`。
 
 ### 许可与验证范围
 
 公开手机样本、分块覆盖和混合负载数据见 [本地验证记录](docs/image-age-validation.md)。
 实岁标签、身份隔离、质量门槛校准和独立验收见 [标注评测流程](docs/age-evaluation.md)。
+跨能力动态并发的实现和容器复测见 [共享资源调度设计](docs/resource-scheduler-design.md)。
 
 YuNet 为 MIT；MiVOLO 仓库代码为 Apache-2.0；官方 HF v2 仓库/权重标注
 **CC-BY-NC-4.0**，商用需另获授权。当前开发选型不代表已获得商业授权，也未进行付费采购。
@@ -494,9 +498,9 @@ docker run --rm --network none --read-only \
 
 ## 视频封面抽帧
 
-`POST /api/v1/video/thumbnail`，请求类型为 `application/json`。服务端通过 `ffprobe`
-探测远程 HTTP(S) 视频时长，再通过 `ffmpeg` 流式输出单个 JPEG 帧；不会将完整视频下载到
-Python 内存。
+`POST /api/v1/video/thumbnail`，请求类型为 `application/json`。服务端先将 HTTP(S) 视频
+写入有界暂存文件，再由 `ffprobe` 和 `ffmpeg` 使用同一个可定位的数据源。默认源文件
+上限为 256 MiB，超限返回 `413`。用完后会释放暂存空间。
 
 | 字段 | 必填 | 默认值 | 规则 |
 |---|---:|---|---|
@@ -544,22 +548,10 @@ curl -X POST http://localhost:62793/api/v1/video/thumbnail \
 | `SONAKIT_MAX_UPLOAD_BYTES` | `20971520` |
 | `SONAKIT_MAX_IMAGE_PIXELS` | `40000000` |
 | `SONAKIT_MAX_IMAGE_DIMENSION` | `16384` |
-| `SONAKIT_IMAGE_CONCURRENCY` | `2` |
-| `SONAKIT_NUDITY_CONCURRENCY` | `1`，范围 `1`-`8` |
-| `SONAKIT_NUDITY_QUEUE_TIMEOUT_SECONDS` | `5`，范围 `0.1`-`60`，仅等待处理名额 |
 | `SONAKIT_NUDITY_MODEL_PATH` | 未设置，使用应用包内 `640m` 模型 |
-| `SONAKIT_NUDITY_INFERENCE_RESOLUTION` | `640`；自定义模型可选 `320`，须与权重匹配 |
 | `SONAKIT_AGE_MODEL_DIR` | 未设置，使用包内固定模型；指定目录仍校验相同清单 |
-| `SONAKIT_AGE_CONCURRENCY` | 未设置时自动在 `1`–`2` 调度。显式设置 `1`–`8` 可固定每个 worker 的额度 |
-| `SONAKIT_AGE_UPLOAD_CONCURRENCY` | `4`，独立上传名额，范围 `1`–`32` |
-| `SONAKIT_AGE_QUEUE_MAX_REQUESTS` | `8`，推理队列等待请求数上限 |
-| `SONAKIT_AGE_QUEUE_MAX_BYTES` | `41943040`，推理队列中上传文件的总字节数上限 |
-| `SONAKIT_AGE_QUEUE_TIMEOUT_SECONDS` | `5`，范围 `0.1`–`60` |
-| `SONAKIT_AGE_UPLOAD_TIMEOUT_SECONDS` | `30`，范围 `0.1`–`120`，超时返回 408 |
-| `SONAKIT_AGE_PROCESSING_TIMEOUT_SECONDS` | `15`，范围 `0.1`–`120`，协作式推理预算 |
-| `SONAKIT_AGE_MAX_FACES` | `32`，范围 `1`–`128`，超限进入不完整分析 |
-| `SONAKIT_AGE_MAX_TILES` | `20`，范围 `1`–`64`，不含一张概览图 |
-| `SONAKIT_VIDEO_THUMBNAIL_CONCURRENCY` | `2` |
+| `SONAKIT_IMAGE_REQUEST_TIMEOUT_SECONDS` | `45`，图片能力总时限 |
+| `SONAKIT_VIDEO_THUMBNAIL_MAX_SOURCE_BYTES` | `268435456`，视频取源字节上限 |
 | `SONAKIT_VIDEO_THUMBNAIL_MAX_DURATION_SECONDS` | `1800` |
 | `SONAKIT_VIDEO_THUMBNAIL_MAX_OUTPUT_WIDTH` | `1080` |
 | `SONAKIT_VIDEO_THUMBNAIL_TOTAL_TIMEOUT_SECONDS` | `60` |

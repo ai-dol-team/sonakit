@@ -5,9 +5,9 @@ from dataclasses import dataclass
 
 from sonakit.media.images import (
     ImageFormat,
+    PreparedImage,
     decode_image,
     encode_image,
-    image_processing_semaphore,
 )
 
 from .models import ConversionOptions, TargetFormat
@@ -39,18 +39,17 @@ class ConvertedImage:
         return self.output_bytes / self.source_bytes
 
 
-def convert_image(data: bytes, options: ConversionOptions) -> ConvertedImage:
-    with image_processing_semaphore:
-        decoded = decode_image(data)
-        width, height = decoded.image.size
-        output_format = _TARGET_IMAGE_FORMATS[options.target_format]
-        output = encode_image(
-            decoded.image,
-            output_format,
-            quality=options.quality,
-            optimize=True,
-            background_color=options.background_color,
-        )
+def convert_image(data: bytes | PreparedImage, options: ConversionOptions) -> ConvertedImage:
+    decoded = decode_image(data)
+    width, height = decoded.image.size
+    output_format = _TARGET_IMAGE_FORMATS[options.target_format]
+    output = encode_image(
+        decoded.image,
+        output_format,
+        quality=options.quality,
+        optimize=True,
+        background_color=options.background_color,
+    )
 
     result = ConvertedImage(
         content=output,
@@ -58,7 +57,7 @@ def convert_image(data: bytes, options: ConversionOptions) -> ConvertedImage:
         height=height,
         source_format=decoded.source_format,
         output_format=output_format,
-        source_bytes=len(data),
+        source_bytes=len(data) if isinstance(data, bytes) else data.encoded_size,
     )
     logger.info(
         "image_conversion_completed source_format=%s output_format=%s width=%d height=%d "

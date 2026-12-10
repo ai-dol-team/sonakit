@@ -20,7 +20,7 @@ from sonakit.capabilities.qr_code.models import (
     QrCodeResult,
 )
 from sonakit.core.errors import CapabilityError
-from sonakit.media.images import decode_image, image_processing_semaphore
+from sonakit.media.images import PreparedImage, decode_image
 
 _ERROR_CORRECTION = {
     ErrorCorrection.LOW: ERROR_CORRECT_L,
@@ -64,15 +64,14 @@ def generate_qr_code(request: GenerateQrCodeRequest) -> GeneratedQrCode:
     return GeneratedQrCode(output.getvalue(), image.width, image.height)
 
 
-def recognize_qr_codes(data: bytes) -> list[QrCodeResult]:
-    with image_processing_semaphore:
-        decoded = decode_image(data)
-        bgr = _to_bgr(decoded.image)
-        detector = cv2.QRCodeDetector()
+def recognize_qr_codes(data: bytes | PreparedImage) -> list[QrCodeResult]:
+    decoded = decode_image(data)
+    bgr = _to_bgr(decoded.image)
+    detector = cv2.QRCodeDetector()
 
-        results = _decode_multiple(detector, bgr)
-        if not results:
-            results = _decode_single(detector, bgr)
+    results = _decode_multiple(detector, bgr)
+    if not results:
+        results = _decode_single(detector, bgr)
 
     if not results:
         raise CapabilityError(
