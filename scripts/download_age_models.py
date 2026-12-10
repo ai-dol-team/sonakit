@@ -30,7 +30,10 @@ def download_models(
             or hashlib.sha256(path.read_bytes()).hexdigest() != spec["sha256"]
         ):
             raise ValueError(f"{name}: pinned official source integrity check failed")
-    artifacts = bundle["artifacts"]
+    artifacts = {
+        name: spec for name, spec in bundle["artifacts"].items() if "generated_from" not in spec
+    }
+    artifacts.update(bundle.get("build_artifacts", {}))
     output.mkdir(parents=True, exist_ok=True)
     for name, spec in artifacts.items():
         target = output / name

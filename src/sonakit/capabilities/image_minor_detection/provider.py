@@ -1,4 +1,4 @@
-"""Offline YuNet detection and pinned official MiVOLO v2 face-only inference."""
+"""Pinned YOLO person/face detection and official MiVOLO v2 paired inference."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import hashlib
 import importlib.util
 import json
 import math
-import threading
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
@@ -19,17 +18,17 @@ from .models import DEFAULT_POLICY, AgePolicy, MinorDetectionReason
 ASSETS = Path(__file__).parent / "assets"
 MANIFEST = json.loads((ASSETS / "manifest.json").read_text())
 MODEL_VERSION = MANIFEST["model_version"]
-DETECTION_EDGE = 1024
-TILE_STEP = 896
-DETECTION_TOP_K = 5000
+DETECTION_EDGE = 640
+DETECTION_STRIDE = 32
+DETECTION_TOP_K = 256
 
 
 @dataclass(frozen=True)
 class FaceCandidate:
     box: tuple[int, int, int, int]
     score: float
-    landmarks: np.ndarray
-    clipped: bool = False
+    body_box: tuple[int, int, int, int] | None = None
+    occluders: tuple[tuple[tuple[int, int, int, int], bool], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -37,35 +36,7 @@ class FaceScan:
     faces: list[FaceCandidate]
     reasons: list[MinorDetectionReason]
     detector_wait_seconds: float = 0
-
-
-def detection_tiles(
-    width: int, height: int, max_tiles: int
-) -> tuple[list[tuple[int, int, int, int]], bool]:
-    """Fit a full-image grid, keeping native resolution wherever the tile budget allows."""
-    columns = max(1, 1 + math.ceil((width - DETECTION_EDGE) / TILE_STEP))
-    rows = max(1, 1 + math.ceil((height - DETECTION_EDGE) / TILE_STEP))
-    if columns == rows == 1:
-        return [], False
-
-    best_scale, best_columns, best_rows = 0.0, 1, 1
-    for nx in range(1, min(columns, max_tiles) + 1):
-        ny = min(rows, max_tiles // nx)
-        scale = min(
-            1.0,
-            (DETECTION_EDGE + (nx - 1) * TILE_STEP) / width,
-            (DETECTION_EDGE + (ny - 1) * TILE_STEP) / height,
-        )
-        if scale > best_scale or (scale == best_scale and nx * ny < best_columns * best_rows):
-            best_scale, best_columns, best_rows = scale, nx, ny
-
-    if best_columns == best_rows == 1:
-        return [], True  # the overview already describes this grid at the same scale
-    edge = math.ceil(DETECTION_EDGE / best_scale)
-    tile_width, tile_height = min(edge, width), min(edge, height)
-    xs = [round(i * (width - tile_width) / max(1, best_columns - 1)) for i in range(best_columns)]
-    ys = [round(i * (height - tile_height) / max(1, best_rows - 1)) for i in range(best_rows)]
-    return [(x, y, x + tile_width, y + tile_height) for y in ys for x in xs], best_scale < 1
+    unassessed_person_count: int = 0
 
 
 def verify_models(directory: Path) -> None:
@@ -103,6 +74,7 @@ class LocalAgeProvider:
     def __init__(self, directory: Path):
         verify_models(directory)
         verify_sources()
+        import onnxruntime as ort
         import torch
         from mivolo_v2.configuration_mivolo import MiVOLOConfig
         from mivolo_v2.mivolo_image_processor import MiVOLOImageProcessor
@@ -110,21 +82,20 @@ class LocalAgeProvider:
 
         torch.set_num_threads(1)
         self._torch = torch
-        self._lock = threading.Lock()
-        self._detector = cv2.FaceDetectorYN.create(
-            str(directory / "face_detection_yunet_2023mar.onnx"),
-            "",
-            (320, 320),
-            score_threshold=0.6,
-            nms_threshold=0.3,
-            # OpenCV's NMS uses zero for no pre-NMS truncation. Apply our own visible
-            # budget below so dense images cannot be silently treated as complete.
-            top_k=0,
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        self._detector = ort.InferenceSession(
+            str(directory / "yolov8x_person_face.onnx"),
+            sess_options=options,
+            providers=["CPUExecutionProvider"],
         )
+        names = json.loads(self._detector.get_modelmeta().custom_metadata_map["names"])
+        if names != {"0": "person", "1": "face"}:
+            raise RuntimeError("Expected pinned YOLO person and face classes")
         config = MiVOLOConfig.from_pretrained(str(directory), local_files_only=True)
         self._processor = MiVOLOImageProcessor.from_pretrained(
-            str(directory),
-            local_files_only=True,
+            str(directory), local_files_only=True
         )
         self._age, loading = MiVOLOForImageClassification.from_pretrained(
             str(directory),
@@ -138,101 +109,137 @@ class LocalAgeProvider:
             loading[key]
             for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")
         ):
-            raise RuntimeError(
-                "Official MiVOLO v2 checkpoint does not match the pinned architecture"
-            )
+            raise RuntimeError("MiVOLO checkpoint differs from the pinned architecture")
         self._age.to(device="cpu", dtype=torch.float32).eval()
-        # Use the official processor's missing-modality path. No person crop is invented.
-        self._missing_body = self._processor(images=[None])["pixel_values"]
-        self._detect_view(np.zeros((320, 320, 3), dtype=np.uint8))
-        self._infer(np.zeros((384, 384, 3), dtype=np.uint8))
+        self._detect(np.zeros((640, 640, 3), dtype=np.uint8), DEFAULT_POLICY.min_detection_score)
+        self._infer(
+            np.zeros((384, 384, 3), dtype=np.uint8), np.zeros((384, 384, 3), dtype=np.uint8)
+        )
 
-    def _detect_view(self, bgr: np.ndarray) -> tuple[np.ndarray, float]:
+    def _detect(self, bgr: np.ndarray, min_score: float) -> np.ndarray:
         height, width = bgr.shape[:2]
-        padded = cv2.copyMakeBorder(bgr, 0, (-height) % 32, 0, (-width) % 32, cv2.BORDER_CONSTANT)
-        queued_at = monotonic()
-        with self._lock:
-            wait_seconds = monotonic() - queued_at
-            self._detector.setInputSize((padded.shape[1], padded.shape[0]))
-            _, rows = self._detector.detect(padded)
-        if rows is None:
-            return np.empty((0, 15), dtype=np.float32), wait_seconds
-        if rows.ndim != 2 or rows.shape[1] != 15 or not np.isfinite(rows).all():
-            raise ValueError("Invalid face detector output")
-        if (rows[:, 2:4] <= 0).any() or (rows[:, 14] < 0).any() or (rows[:, 14] > 1).any():
-            raise ValueError("Invalid face detector geometry or score")
-        return rows, wait_seconds
+        scale = min(DETECTION_EDGE / height, DETECTION_EDGE / width)
+        scaled_width = max(1, round(width * scale))
+        scaled_height = max(1, round(height * scale))
+        padded_width = math.ceil(scaled_width / DETECTION_STRIDE) * DETECTION_STRIDE
+        padded_height = math.ceil(scaled_height / DETECTION_STRIDE) * DETECTION_STRIDE
+        left = round((padded_width - scaled_width) / 2 - 0.1)
+        top = round((padded_height - scaled_height) / 2 - 0.1)
+        canvas = np.full((padded_height, padded_width, 3), 114, dtype=np.uint8)
+        canvas[top : top + scaled_height, left : left + scaled_width] = cv2.resize(
+            bgr, (scaled_width, scaled_height), interpolation=cv2.INTER_LINEAR
+        )
+        tensor = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32)
+        tensor /= 255.0
+        output = self._detector.run(None, {self._detector.get_inputs()[0].name: tensor})[0]
+        if output.ndim != 3 or output.shape[:2] != (1, 6) or not np.isfinite(output).all():
+            raise ValueError("Invalid YOLO detection output")
+        predictions = output[0].T
+        classes = predictions[:, 4:].argmax(axis=1)
+        scores = predictions[:, 4:].max(axis=1)
+        usable = (scores > min_score) & (predictions[:, 2] > 0) & (predictions[:, 3] > 0)
+        predictions, classes, scores = predictions[usable], classes[usable], scores[usable]
+        xywh = predictions[:, :4].copy()
+        xywh[:, :2] -= xywh[:, 2:4] / 2
+        kept = []
+        for category in (0, 1):
+            positions = np.flatnonzero(classes == category)
+            selected = cv2.dnn.NMSBoxes(
+                xywh[positions].tolist(), scores[positions].tolist(), min_score, 0.7
+            )
+            kept.extend(positions[np.asarray(selected, dtype=int).reshape(-1)])
+        if not kept:
+            return np.empty((0, 6), dtype=np.float32)
+        selected = np.asarray(kept, dtype=int)
+        selected = selected[np.argsort(-scores[selected], kind="stable")]
+        boxes = xywh[selected].copy()
+        boxes[:, 2:] += boxes[:, :2]
+        boxes[:, [0, 2]] = np.clip((boxes[:, [0, 2]] - left) / scale, 0, width)
+        boxes[:, [1, 3]] = np.clip((boxes[:, [1, 3]] - top) / scale, 0, height)
+        valid = (boxes[:, 2] - boxes[:, 0] >= 1) & (boxes[:, 3] - boxes[:, 1] >= 1)
+        return np.column_stack((boxes[valid], scores[selected][valid], classes[selected][valid]))
 
-    def scan(self, rgb: np.ndarray, *, max_faces: int, max_tiles: int, deadline: float) -> FaceScan:
-        height, width = rgb.shape[:2]
-        tiles, reduced = detection_tiles(width, height, max_tiles)
-        views = [(0, 0, width, height), *tiles]
-        reasons = [MinorDetectionReason.DETECTION_LIMIT] if reduced else []
-        candidates: list[FaceCandidate] = []
-        detector_wait = 0.0
-        for left, top, right, bottom in views:
-            if len(candidates) >= DETECTION_TOP_K:
-                reasons.append(MinorDetectionReason.DETECTION_LIMIT)
-                break
-            if monotonic() >= deadline:
-                reasons.append(MinorDetectionReason.TIME_LIMIT)
-                break
-            view = rgb[top:bottom, left:right]
-            scale = min(1.0, DETECTION_EDGE / max(view.shape[:2]))
-            if scale < 1:
-                view = cv2.resize(
-                    view,
-                    (max(1, round(view.shape[1] * scale)), max(1, round(view.shape[0] * scale))),
-                )
-            rows, wait_seconds = self._detect_view(cv2.cvtColor(view, cv2.COLOR_RGB2BGR))
-            detector_wait += wait_seconds
-            sx = (right - left) / view.shape[1]
-            sy = (bottom - top) / view.shape[0]
-            if len(rows) >= DETECTION_TOP_K:
-                reasons.append(MinorDetectionReason.DETECTION_LIMIT)
-            for row in rows[: DETECTION_TOP_K - len(candidates)]:
-                x, y, w, h = row[:4] * [sx, sy, sx, sy]
-                x, y = float(x) + left, float(y) + top
-                x1, y1 = max(0, math.floor(x)), max(0, math.floor(y))
-                x2, y2 = min(width, math.ceil(x + w)), min(height, math.ceil(y + h))
-                if x2 <= x1 or y2 <= y1:
-                    continue
-                points = row[4:14].reshape(5, 2) * [sx, sy] + [left, top]
-                candidates.append(
-                    FaceCandidate(
-                        (x1, y1, x2 - x1, y2 - y1),
-                        float(row[14]),
-                        points,
-                        x < left or y < top or x + w > right or y + h > bottom,
-                    )
-                )
-        if len(candidates) >= DETECTION_TOP_K:
+    def scan(
+        self,
+        rgb: np.ndarray,
+        *,
+        max_faces: int,
+        deadline: float,
+        min_score: float = DEFAULT_POLICY.min_detection_score,
+    ) -> FaceScan:
+        from mivolo.data.misc import assign_faces
+
+        if monotonic() >= deadline:
+            return FaceScan([], [MinorDetectionReason.TIME_LIMIT])
+        rows = self._detect(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), min_score)
+        reasons = []
+        if len(rows) > DETECTION_TOP_K:
             reasons.append(MinorDetectionReason.DETECTION_LIMIT)
-        if monotonic() >= deadline:
-            reasons.append(MinorDetectionReason.TIME_LIMIT)
-        if not candidates:
-            return FaceScan([], list(dict.fromkeys(reasons)), detector_wait)
-        # Prefer a fully contained face over a duplicate cut off by a tile seam.
-        ranks = [face.score + (0 if face.clipped else 1) for face in candidates]
-        indices = cv2.dnn.NMSBoxes([list(face.box) for face in candidates], ranks, 0.0, 0.3)
-        faces = [candidates[int(i)] for i in np.asarray(indices).reshape(-1)]
-        faces.sort(key=lambda face: face.score, reverse=True)
-        if len(faces) > max_faces:
+        rows = rows[:DETECTION_TOP_K]
+        face_rows, body_rows = rows[rows[:, 5] == 1], rows[rows[:, 5] == 0]
+        if len(face_rows) > max_faces:
             reasons.append(MinorDetectionReason.FACE_LIMIT)
+        assignments, unassigned = assign_faces(
+            [self._torch.tensor(row[:4], dtype=self._torch.float32) for row in body_rows],
+            [self._torch.tensor(row[:4], dtype=self._torch.float32) for row in face_rows],
+        )
+        face_boxes = [self._box(row) for row in face_rows]
+        body_boxes = [self._box(row) for row in body_rows]
+        faces = []
+        for index, row in enumerate(face_rows[:max_faces]):
+            body_index = assignments[index]
+            body = body_boxes[body_index] if body_index is not None else None
+            occluders = tuple((box, False) for box in face_boxes) + tuple(
+                (box, True) for i, box in enumerate(body_boxes) if i != body_index
+            )
+            faces.append(FaceCandidate(face_boxes[index], float(row[4]), body, occluders))
         if monotonic() >= deadline:
             reasons.append(MinorDetectionReason.TIME_LIMIT)
-        return FaceScan(faces[:max_faces], list(dict.fromkeys(reasons)), detector_wait)
+        return FaceScan(faces, reasons, unassessed_person_count=len(unassigned))
+
+    @staticmethod
+    def _box(row) -> tuple[int, int, int, int]:
+        x1, y1, x2, y2 = map(int, row[:4])
+        if x2 <= x1 or y2 <= y1:
+            raise ValueError("Invalid clipped YOLO box")
+        return x1, y1, x2 - x1, y2 - y1
+
+    @staticmethod
+    def _body_crop(rgb: np.ndarray, face: FaceCandidate) -> np.ndarray | None:
+        if face.body_box is None:
+            return None
+        x, y, width, height = face.body_box
+        if min(width, height) < 50:
+            return None
+        crop = rgb[y : y + height, x : x + width].copy()
+        for (ox, oy, ow, oh), is_person in face.occluders:
+            left, top = max(0, ox - x), max(0, oy - y)
+            right, bottom = min(width, ox + ow - x), min(height, oy + oh - y)
+            if right <= left or bottom <= top:
+                continue
+            if is_person:
+                left = 0 if left / width < 0.3 else left
+                top = 0 if top / height < 0.3 else top
+                right = width if (width - right) / width < 0.3 else right
+                bottom = height if (height - bottom) / height < 0.3 else bottom
+            crop[top:bottom, left:right] = 0
+        if np.count_nonzero(crop) / crop.size < 0.4:
+            return None
+        return cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)
 
     def estimate(self, rgb: np.ndarray, face: FaceCandidate) -> float:
-        x, y, w, h = face.box
-        # Official v2 uses rectangular face crops, with no landmark alignment or body crop.
-        bgr = cv2.cvtColor(rgb[y : y + h, x : x + w], cv2.COLOR_RGB2BGR)
-        return self._infer(bgr)
+        x, y, width, height = face.box
+        face_crop = cv2.cvtColor(rgb[y : y + height, x : x + width], cv2.COLOR_RGB2BGR)
+        body_crop = None
+        if face.body_box is not None:
+            body_crop = self._body_crop(rgb, face)
+        return self._infer(face_crop, body_crop)
 
-    def _infer(self, bgr: np.ndarray) -> float:
-        face_input = self._processor(images=[bgr])["pixel_values"]
+    def _infer(self, face_crop: np.ndarray, body_crop: np.ndarray | None) -> float:
+        face_input = self._processor(images=[face_crop])["pixel_values"]
+        body_input = self._processor(images=[body_crop])["pixel_values"]
         with self._torch.inference_mode():
-            output = self._age(faces_input=face_input, body_input=self._missing_body)
+            output = self._age(faces_input=face_input, body_input=body_input)
         return validate_age_output(output.age_output.detach().cpu().numpy())
 
 
@@ -251,32 +258,8 @@ def quality_reasons(
 ) -> list[MinorDetectionReason]:
     x, y, w, h = face.box
     reasons = []
-    if face.score < policy.min_detection_score:
-        reasons.append(MinorDetectionReason.LOW_SCORE)
     if min(w, h) < policy.min_face_side:
         reasons.append(MinorDetectionReason.SMALL)
-    if face.clipped:
-        reasons.append(MinorDetectionReason.CLIPPED)
-    points = face.landmarks
-    # YuNet: right eye, left eye, nose, right mouth corner, left mouth corner.
-    eye_vector = points[1] - points[0]
-    distance = float(np.linalg.norm(eye_vector))
-    if distance < policy.min_eye_distance:
-        reasons.append(MinorDetectionReason.SMALL)
-    if distance > 0:
-        horizontal = eye_vector / distance
-        vertical = np.array([-horizontal[1], horizontal[0]])
-        relative_nose = (points[2] - (points[0] + points[1]) / 2) / distance
-        if (
-            abs(math.degrees(math.atan2(eye_vector[1], eye_vector[0]))) > policy.max_roll_degrees
-            or abs(float(relative_nose @ horizontal)) > policy.max_nose_offset
-            or not policy.min_nose_drop <= float(relative_nose @ vertical) <= policy.max_nose_drop
-            or (points[:, 0] < x).any()
-            or (points[:, 0] > x + w).any()
-            or (points[:, 1] < y).any()
-            or (points[:, 1] > y + h).any()
-        ):
-            reasons.append(MinorDetectionReason.POSE)
     gray = cv2.cvtColor(rgb[y : y + h, x : x + w], cv2.COLOR_RGB2GRAY)
     normalized = cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
     if float(cv2.Laplacian(normalized, cv2.CV_64F).var()) < policy.min_sharpness:

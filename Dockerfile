@@ -43,11 +43,16 @@ COPY pyproject.toml uv.lock README.md ./
 COPY vendor ./vendor
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-install-project --no-binary-package pillow
+    uv sync --frozen --no-dev --group model-export --no-install-project --no-binary-package pillow
 
 COPY src ./src
 COPY --from=models /models/640m.onnx ./src/sonakit/capabilities/image_nudity/assets/640m.onnx
 COPY --from=models /models/age/ ./src/sonakit/capabilities/image_minor_detection/assets/
+
+COPY scripts/export_minor_detector.py /scripts/export_minor_detector.py
+RUN --network=none /app/.venv/bin/python /scripts/export_minor_detector.py \
+    --directory /app/src/sonakit/capabilities/image_minor_detection/assets \
+    --manifest /app/src/sonakit/capabilities/image_minor_detection/assets/manifest.json
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-editable --no-binary-package pillow

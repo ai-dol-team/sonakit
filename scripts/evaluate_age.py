@@ -20,20 +20,20 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from sonakit.capabilities.image_minor_detection.models import (
     AGE_THRESHOLD,
-    DEFAULT_POLICY,
     AgePolicy,
     MinorDetectionResponse,
 )
 from sonakit.capabilities.image_minor_detection.provider import (
     DETECTION_EDGE,
+    DETECTION_STRIDE,
+    DETECTION_TOP_K,
     MANIFEST,
     MODEL_VERSION,
-    TILE_STEP,
 )
 from sonakit.capabilities.image_minor_detection.service import (
     MAX_FACES,
-    MAX_TILES,
     POLICY_VERSION,
+    runtime_policy,
     screen_image,
     validate_runtime,
 )
@@ -79,8 +79,8 @@ class Outcome:
     error_diagnostics: dict | None = None
 
     @property
-    def decision(self) -> bool | None:
-        return self.result.has_suspected_minor if self.result is not None else None
+    def decision(self) -> str | None:
+        return self.result.decision if self.result is not None else None
 
     @property
     def diagnostics(self) -> dict:
@@ -284,15 +284,17 @@ def risk_metrics(rows: list[Outcome]) -> dict[str, object]:
     return {
         "images": len(rows),
         "underage_false_pass": rate(
-            (row.cluster, row.decision is False) for row in rows if row.has_minor
+            (row.cluster, row.decision == "no_minor_detected") for row in rows if row.has_minor
         ),
         "adult_false_block": rate(
-            (row.cluster, row.decision is True) for row in rows if row.all_adults
+            (row.cluster, row.decision == "minor_suspected") for row in rows if row.all_adults
         ),
         "adult_not_cleared": rate(
-            (row.cluster, row.decision is not False) for row in rows if row.all_adults
+            (row.cluster, row.decision != "no_minor_detected") for row in rows if row.all_adults
         ),
-        "unable_to_evaluate": rate((row.cluster, row.decision is None) for row in rows),
+        "unable_to_evaluate": rate(
+            (row.cluster, row.decision in {None, "inconclusive"}) for row in rows
+        ),
         "analysis_complete": rate(
             (row.cluster, bool(row.diagnostics.get("analysis_complete"))) for row in rows
         ),
@@ -364,7 +366,7 @@ def detection_metrics(rows: list[Outcome]) -> dict[str, object]:
             by_size[size_band(box)].append(observation)
             for condition, value in person.conditions.items():
                 by_condition[condition][value].append(observation)
-        missed_minor_false_pass += missed_minor and row.decision is False
+        missed_minor_false_pass += missed_minor and row.decision == "no_minor_detected"
         image_reasons.update(diagnostics.get("reasons", []))
         for face in faces:
             quality_reasons.update(face["reasons"])
@@ -432,10 +434,10 @@ def evaluation_contract(policy: AgePolicy) -> dict[str, object]:
             "max_upload_bytes": settings.max_upload_bytes,
             "max_image_pixels": settings.max_image_pixels,
             "max_image_dimension": settings.max_image_dimension,
-            "max_tiles": MAX_TILES,
             "max_faces": MAX_FACES,
             "detection_input_edge": DETECTION_EDGE,
-            "native_tile_step": TILE_STEP,
+            "detection_stride": DETECTION_STRIDE,
+            "max_candidates": DETECTION_TOP_K,
             "processing_timeout_seconds": settings.image_request_timeout_seconds,
         },
         "metrics": {"risk_age": RISK_AGE, "box_iou_threshold": IOU_THRESHOLD},
@@ -472,7 +474,7 @@ def main() -> None:
         policy = (
             AgePolicy.model_validate_json(args.policy.read_bytes())
             if args.policy
-            else DEFAULT_POLICY
+            else runtime_policy()
         )
         contract = evaluation_contract(policy)
         contract_sha = canonical_sha256(contract)

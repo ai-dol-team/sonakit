@@ -31,6 +31,11 @@ dependencies = [
 ]
 
 [dependency-groups]
+model-export = [
+  "ultralytics-opencv-headless==8.4.231",
+  "omegaconf==2.3.0",
+  "onnx==1.17.0",
+]
 dev = [
   "httpx>=0.28,<1",
   "pytest>=9,<10",
@@ -43,7 +48,7 @@ packages = ["src/sonakit"]
 [tool.hatch.build]
 artifacts = [
   "src/sonakit/capabilities/image_nudity/assets/640m.onnx",
-  "src/sonakit/capabilities/image_minor_detection/assets/*.onnx",
+  "src/sonakit/capabilities/image_minor_detection/assets/yolov8x_person_face.onnx",
   "src/sonakit/capabilities/image_minor_detection/assets/*.safetensors",
 ]
 

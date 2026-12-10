@@ -27,7 +27,9 @@ def response(suspected, boxes=(), *, complete=True):
     return MinorDetectionResponse(
         width=400,
         height=300,
-        has_suspected_minor=suspected,
+        decision="minor_suspected" if suspected else "no_minor_detected",
+        suspected_below=18,
+        adult_from=18,
         face_count=len(boxes),
         analysis_complete=complete,
         reasons=[],
@@ -120,7 +122,7 @@ def test_report_includes_missed_minors_and_keeps_errors_in_denominator(evaluator
         evaluator.Outcome(rows[1], clusters[1], 190, response(False, (BOX,))),
         evaluator.Outcome(rows[2], clusters[2], 140, response(True, (BOX,))),
         evaluator.Outcome(rows[3], clusters[3], 20, error="invalid_image"),
-        evaluator.Outcome(rows[4], clusters[4], 40, error="minor_detection_face_quality"),
+        evaluator.Outcome(rows[4], clusters[4], 40, error="age_inference_failed"),
     ]
     report = evaluator.make_report(outcomes)
     overall = report["overall"]
@@ -131,7 +133,7 @@ def test_report_includes_missed_minors_and_keeps_errors_in_denominator(evaluator
     assert overall["unable_to_evaluate"]["fraction"] == 0.4
     assert overall["analysis_complete"]["fraction"] == 0.6
     assert overall["ground_truth_age_unavailable_images"] == 1
-    assert overall["errors"] == {"invalid_image": 1, "minor_detection_face_quality": 1}
+    assert overall["errors"] == {"invalid_image": 1, "age_inference_failed": 1}
     assert report["groups"]["device"]["ios"]["unable_to_evaluate"]["fraction"] == 0.5
     assert report["local_processing_ms_p95"] == 200
 
@@ -159,7 +161,7 @@ def test_evaluation_reports_condition_specific_recall_and_unestimated_faces(eval
             example(evaluator, "dim.jpg", "holdout", [dim]),
             0,
             130,
-            error="minor_detection_face_quality",
+            error="age_inference_failed",
             error_diagnostics={
                 "analysis_complete": True,
                 "faces": [{"box": BOX, "reasons": ["poor_lighting"], "estimated_age": None}],
@@ -169,7 +171,7 @@ def test_evaluation_reports_condition_specific_recall_and_unestimated_faces(eval
             example(evaluator, "occluded.jpg", "holdout", [hidden]),
             1,
             130,
-            error="minor_detection_no_face",
+            error="age_unavailable",
         ),
     ]
     report = evaluator.make_report(outcomes)
@@ -193,7 +195,7 @@ def test_evaluation_reports_condition_specific_recall_and_unestimated_faces(eval
 
 
 def test_holdout_checks_dataset_and_evaluation_contract(tmp_path, evaluator):
-    contract = evaluator.evaluation_contract(evaluator.DEFAULT_POLICY)
+    contract = evaluator.evaluation_contract(evaluator.AgePolicy())
     digest = evaluator.canonical_sha256(contract)
     assert evaluator.canonical_sha256(evaluator.MANIFEST) == contract["model_manifest_sha256"]
     report = tmp_path / "calibration.json"
@@ -212,3 +214,13 @@ def test_holdout_checks_dataset_and_evaluation_contract(tmp_path, evaluator):
         evaluator.verify_calibration_report(report, "changed", digest)
     with pytest.raises(ValueError, match="model, policy, budgets, or metrics differ"):
         evaluator.verify_calibration_report(report, "dataset", "changed")
+
+
+def test_inconclusive_is_counted_as_business_uncertainty(evaluator):
+    image = example(evaluator, "adult.jpg", "holdout", [person("adult", 30)])
+    result = response(False, (BOX,)).model_copy(update={"decision": "inconclusive"})
+    metrics = evaluator.risk_metrics([evaluator.Outcome(image, 0, 10, result=result)])
+    assert metrics["unable_to_evaluate"]["events"] == 1
+    assert metrics["adult_false_block"]["events"] == 0
+    assert metrics["adult_not_cleared"]["events"] == 1
+    assert metrics["errors"] == {}

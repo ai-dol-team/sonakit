@@ -5,7 +5,6 @@ from uuid import uuid4
 
 import anyio
 import httpx
-import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -47,7 +46,7 @@ def adult_backend(monkeypatch):
     class Backend:
         def scan(self, rgb, **kwargs):
             assert rgb.shape == (48, 31, 3)
-            return FaceScan([FaceCandidate((0, 0, 31, 48), 0.95, np.zeros((5, 2)))], [])
+            return FaceScan([FaceCandidate((0, 0, 31, 48), 0.95)], [])
 
         def estimate(self, rgb, face):
             return 34.0
@@ -85,7 +84,7 @@ def test_normal_entrypoint_accepts_all_four_sources(client, photo, monkeypatch):
     responses = [client.post(ENDPOINT, **request) for request in sources]
     assert all(response.status_code == 200 for response in responses)
     assert all(response.json() == responses[0].json() for response in responses)
-    assert responses[0].json()["has_suspected_minor"] is False
+    assert responses[0].json()["decision"] == "no_minor_detected"
     spec = client.get("/openapi.json").json()["paths"][ENDPOINT]["post"]
     assert set(spec["requestBody"]["content"]) >= {
         "image/heic",
@@ -347,7 +346,7 @@ def test_remote_download_checks_response_and_stream(
     )
     if expected == 200:
         assert response.status_code == 200
-        assert response.json()["has_suspected_minor"] is False
+        assert response.json()["decision"] == "no_minor_detected"
     else:
         assert_error(response, expected, code)
 

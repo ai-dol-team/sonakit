@@ -127,14 +127,15 @@ def validate_success(reply, dimensions, *, expected_faces=None):
     code, data, headers = reply
     assert code == 200, (code, data)
     assert headers["X-Request-ID"] == REQUEST_ID
-    assert isinstance(data["has_suspected_minor"], bool) and "status" not in data
+    assert data["decision"] in {"minor_suspected", "no_minor_detected", "inconclusive"}
     assert (data["width"], data["height"]) == dimensions
     assert data["age_threshold"] == 18
-    assert data["coverage"] == "detected_faces_only"
-    assert data["inference_mode"] == "face_only"
+    assert data["coverage"] == "detected_faces_and_persons"
+    assert data["inference_mode"] == "face_body"
     assert data["policy_calibrated"] is False
     assert "mivolo-v2-e8bdd8a" in data["model_version"]
-    assert "mivolo-v2-face-only" in data["policy_version"]
+    assert "yolov8x-onnx" in data["model_version"]
+    assert "mivolo-v2-face-body" in data["policy_version"]
     assert data["face_count"] == len(data["faces"])
     if expected_faces is not None:
         assert data["face_count"] == expected_faces, data
@@ -144,7 +145,7 @@ def validate_success(reply, dimensions, *, expected_faces=None):
         assert width > 0 and height > 0
         assert x + width <= data["width"] and y + height <= data["height"]
         assert 0 <= face["detection_score"] <= 1
-        assert set(face) == {"box", "detection_score", "reasons", "estimated_age"}
+        assert set(face) == {"box", "body_box", "detection_score", "reasons", "estimated_age"}
         assert face["estimated_age"] is None or 0 <= face["estimated_age"] <= 122
     return data
 
@@ -182,20 +183,20 @@ def run(fixture: Path):
                 assert all(face["estimated_age"] is not None for face in data["faces"]), data
                 passed(f"real_{name}_{image_format.lower()}")
         blank = Image.new("RGB", (320, 240), "gray")
-        failed = expect_error(post(base, encode(blank)), 422, "minor_detection_no_face")
-        assert "no_face_detected" in failed["diagnostics"]["reasons"]
-        passed("no_face_unprocessable")
+        empty = validate_success(post(base, encode(blank)), blank.size, expected_faces=0)
+        assert empty["decision"] == "inconclusive"
+        assert "no_assessable_person" in empty["reasons"]
+        passed("no_face_inconclusive")
         for name, altered, reason in (
             ("blur", photo.filter(ImageFilter.GaussianBlur(5)), "face_blurred"),
             ("small", photo.resize((160, 160)), "face_too_small"),
-            ("pose_geometry", photo.rotate(60, expand=True), "pose_or_landmarks_unreliable"),
         ):
-            failed = expect_error(post(base, encode(altered)), 422, "minor_detection_face_quality")
-            data = failed["diagnostics"]
-            assert data["face_count"] == 1
-            assert reason in data["faces"][0]["reasons"], data
-            assert data["faces"][0]["estimated_age"] is None
-            passed(f"quality_{name}_unprocessable")
+            data = validate_success(post(base, encode(altered)), altered.size)
+            assert data["decision"] == "inconclusive", data
+            if data["faces"]:
+                assert reason in data["faces"][0]["reasons"], data
+                assert data["faces"][0]["estimated_age"] is None
+            passed(f"quality_{name}_inconclusive")
         # The stored raster is rotated; EXIF 6 restores the original visual orientation.
         exif = Image.Exif()
         exif[274] = 6

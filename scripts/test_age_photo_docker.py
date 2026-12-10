@@ -26,9 +26,9 @@ def heic(image: Image.Image) -> bytes:
 
 
 def validate_photos(base: str, image: Image.Image, photos: Path) -> None:
-    patch = image.crop((150, 40, 300, 215))
+    patch = image.crop((150, 40, 300, 215)).resize((450, 525), Image.Resampling.LANCZOS)
     photo = Image.new("RGB", (4000, 3000), "gray")
-    positions = ((950, 320), (1700, 2790), (3790, 2800))
+    positions = ((300, 320), (1700, 2400), (3450, 2400))
     for point in positions:
         photo.paste(patch, point)
     for image_format, payload in (("JPEG", encode(photo, "JPEG")), ("HEIC", heic(photo))):
@@ -40,7 +40,7 @@ def validate_photos(base: str, image: Image.Image, photos: Path) -> None:
         assert result["analysis_complete"], result
         for left, top in positions:
             assert any(
-                left < x < left + 75 and top < y < top + 75
+                left < x < left + 225 and top < y < top + 225
                 for x, y, _, _ in (face["box"] for face in result["faces"])
             ), result
         print(
@@ -56,16 +56,7 @@ def validate_photos(base: str, image: Image.Image, photos: Path) -> None:
         payload = (photos / name).read_bytes()
         display_size = size
         reply = post(base, payload)
-        if reply[0] == 200:
-            result = validate_success(reply, display_size)
-            assert result["analysis_complete"], (name, result)
-        else:
-            # Some format fixtures contain no assessable human face.
-            code = reply[1].get("code")
-            assert code in {"minor_detection_no_face", "minor_detection_face_quality"}, reply
-            failure = expect_error(reply, 422, code)
-            result = failure["diagnostics"]
-            assert (result["width"], result["height"]) == display_size
+        result = validate_success(reply, display_size)
         print(json.dumps({"photo": name, "size": display_size, "status": reply[0]}), flush=True)
 
     for name, code, error in (
@@ -147,12 +138,9 @@ def benchmark(base: str, small: bytes, large: bytes) -> None:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 results.extend(pool.map(request, range(8)))
         for row in results:
-            assert row["status"] in {200, 503} or row["code"] in {
-                "minor_detection_no_face",
-                "minor_detection_face_quality",
-            }, row
+            assert row["status"] in {200, 503}, row
         assert any(row["format"] == "JPEG" and row["status"] == 200 for row in results), results
-        assert any(row["format"] == "HEIC" and row["status"] in {200, 422} for row in results), (
+        assert any(row["format"] == "HEIC" and row["status"] == 200 for row in results), (
             results
         )
         times = sorted(row["ms"] for row in results)

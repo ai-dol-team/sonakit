@@ -1,12 +1,6 @@
 {
-  "model_version": "yunet-2023mar+mivolo-v2-e8bdd8a-face-only-fp32",
+  "model_version": "yolov8x-onnx-rect-person-face-b3d071a+mivolo-v2-e8bdd8a-face-body-fp32",
   "artifacts": {
-    "face_detection_yunet_2023mar.onnx": {
-      "url": "https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
-      "size": 232589,
-      "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
-      "license": "MIT"
-    },
     "config.json": {
       "url": "https://huggingface.co/iitolstykh/mivolo_v2/resolve/e8bdd8aec21ae468cbfe73b41f52550105ad8fbf/config.json",
       "size": 924,
@@ -24,6 +18,12 @@
       "size": 115078528,
       "sha256": "96efb47051c038ebeec74b73b4253c5fd000433e5afcab7deee0bd8f3fa7bf18",
       "license": "CC-BY-NC-4.0"
+    },
+    "yolov8x_person_face.onnx": {
+      "generated_from": "yolov8x_person_face.pt",
+      "size": 272596933,
+      "sha256": "d62f836a6908842e0accc0043c0d9b294d0fa9161925b8100fa0090136967d9d",
+      "license": "AGPL-3.0"
     }
   },
   "source_artifacts": {
@@ -84,5 +84,26 @@
     }
   },
   "hf_revision": "e8bdd8aec21ae468cbfe73b41f52550105ad8fbf",
-  "mivolo_revision": "37475e3f8818b5f22448003feec3e64b01bfb188"
+  "mivolo_revision": "37475e3f8818b5f22448003feec3e64b01bfb188",
+  "detector_revision": "b3d071aedccd46a3b2d4b40609da6880a815f395",
+  "build_artifacts": {
+    "yolov8x_person_face.pt": {
+      "url": "https://huggingface.co/iitolstykh/YOLO-Face-Person-Detector/resolve/b3d071aedccd46a3b2d4b40609da6880a815f395/yolov8x_person_face.pt",
+      "size": 136716488,
+      "sha256": "2620f45609a65f909eb876bd7401308b5a8f3843ad5a03cb7416066a3e492989",
+      "license": "AGPL-3.0"
+    }
+  },
+  "export": {
+    "torch": "2.5.1",
+    "ultralytics-opencv-headless": "8.4.231",
+    "onnx": "1.17.0",
+    "opset": 17,
+    "input_size": 640,
+    "precision": "fp32",
+    "nms": false,
+    "dynamic": true,
+    "stride": 32,
+    "letterbox": "rectangular"
+  }
 }

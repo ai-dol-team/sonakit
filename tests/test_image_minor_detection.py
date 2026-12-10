@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from sonakit.capabilities.image_minor_detection import MODULE, service
-from sonakit.capabilities.image_minor_detection.models import MinorDetectionReason
+from sonakit.capabilities.image_minor_detection.models import AgePolicy, MinorDetectionReason
 from sonakit.capabilities.image_minor_detection.provider import (
     ASSETS,
     MANIFEST,
@@ -40,13 +40,7 @@ def image_bytes():
 
 
 def face(x=30, score=0.95):
-    return FaceCandidate(
-        (x, 30, 90, 110),
-        score,
-        np.array(
-            [[x + 25, 60], [x + 65, 60], [x + 45, 85], [x + 30, 110], [x + 60, 110]], dtype=float
-        ),
-    )
+    return FaceCandidate((x, 30, 90, 110), score)
 
 
 class FakeProvider:
@@ -96,9 +90,11 @@ def test_binary_screening_through_application(provider, ages, expected):
         client.close()
     assert response.status_code == 200, response.json()
     result = response.json()
-    assert result["has_suspected_minor"] is expected
+    assert result["decision"] == ("minor_suspected" if expected else "no_minor_detected")
     assert result["analysis_complete"] and result["face_count"] == len(ages)
-    assert result["coverage"] == "detected_faces_only" and result["policy_calibrated"] is False
+    assert (
+        result["coverage"] == "detected_faces_and_persons" and result["policy_calibrated"] is False
+    )
     assert "status" not in result and all("status" not in face for face in result["faces"])
 
 
@@ -131,7 +127,7 @@ def test_partial_result_through_application(provider, monkeypatch, first_age, ht
     body = response.json()
     assert response.status_code == http_status, body
     if http_status == 200:
-        assert body["has_suspected_minor"] is True
+        assert body["decision"] == "minor_suspected"
         diagnostics = body
     else:
         assert "has_suspected_minor" not in body
@@ -147,39 +143,31 @@ def test_partial_result_through_application(provider, monkeypatch, first_age, ht
 )
 def test_incomplete_analysis_preserves_only_suspected_evidence(provider, reason):
     provider.reasons = [reason]
-    with pytest.raises(CapabilityError) as error:
-        service.screen_image(image_bytes())
-    assert error.value.status_code == 503
-    assert error.value.reason == reason
-    assert error.value.diagnostics["analysis_complete"] is False
+    result = service.screen_image(image_bytes())
+    assert result.decision == "inconclusive"
+    assert reason in result.reasons
+    assert not result.analysis_complete
     provider.ages = [10]
     result = service.screen_image(image_bytes())
-    assert result.has_suspected_minor is True and not result.analysis_complete
+    assert result.decision == "minor_suspected" and not result.analysis_complete
 
 
 def test_quality_failure_skips_age_inference(provider):
     output = BytesIO()
     Image.new("RGB", (320, 240), "white").save(output, format="PNG")
-    with pytest.raises(CapabilityError) as error:
-        service.screen_image(output.getvalue())
-    assert error.value.code == "minor_detection_face_quality"
-    failed_face = error.value.diagnostics["faces"][0]
-    assert MinorDetectionReason.BLUR in failed_face["reasons"]
-    assert MinorDetectionReason.LIGHT in failed_face["reasons"]
-    assert failed_face["estimated_age"] is None
+    result = service.screen_image(output.getvalue())
+    assert result.decision == "inconclusive"
+    assert MinorDetectionReason.BLUR in result.faces[0].reasons
+    assert MinorDetectionReason.LIGHT in result.faces[0].reasons
+    assert result.faces[0].estimated_age is None
     assert provider.calls == 0
 
 
-def test_quality_geometry_and_size_gates():
+def test_quality_uses_crop_size_and_pixels():
     rgb = np.asarray(Image.open(BytesIO(image_bytes())))
-    small = FaceCandidate((30, 30, 20, 20), 0.9, face().landmarks, True)
-    issues = quality_reasons(rgb, small)
-    assert MinorDetectionReason.SMALL in issues
-    assert MinorDetectionReason.CLIPPED in issues
-    assert MinorDetectionReason.POSE in issues
-    points = face().landmarks.copy()
-    points[2, 0] += 30
-    assert MinorDetectionReason.POSE in quality_reasons(rgb, FaceCandidate(face().box, 0.9, points))
+    small = FaceCandidate((30, 30, 20, 20), 0.9)
+    assert quality_reasons(rgb, small) == [MinorDetectionReason.SMALL]
+    assert quality_reasons(rgb, face()) == []
 
 
 def test_time_budget_errors_when_no_evidence_was_obtained(provider, monkeypatch):
@@ -257,19 +245,24 @@ def test_official_preprocessing_uses_letterbox_rgb_and_missing_modality():
     assert (missing == missing[:, :, :1, :1]).all()
 
 
-def test_provider_passes_original_bgr_face_crop_without_alignment(monkeypatch):
+def test_provider_passes_paired_original_bgr_crops(monkeypatch):
     runtime = object.__new__(LocalAgeProvider)
-    rgb = np.full((240, 320, 3), [180, 90, 30], dtype=np.uint8)
-    crops = []
+    rgb = np.full((150, 160, 3), [100, 110, 120], dtype=np.uint8)
+    seen = []
 
-    def infer(bgr):
-        crops.append(bgr)
-        return 30.0
+    def infer(face_crop, body_crop):
+        seen.append((face_crop.copy(), body_crop.copy()))
+        return 23.0
 
     monkeypatch.setattr(runtime, "_infer", infer)
-    assert runtime.estimate(rgb, face()) == 30
-    assert crops[0].shape == (110, 90, 3)
-    np.testing.assert_array_equal(crops[0][0, 0], [30, 90, 180])
+    candidate = FaceCandidate(
+        (30, 30, 90, 100), 0.9, (10, 10, 130, 130), (((30, 30, 90, 100), False),)
+    )
+    assert runtime.estimate(rgb, candidate) == 23.0
+    np.testing.assert_array_equal(seen[0][0], rgb[30:130, 30:120, ::-1])
+    assert seen[0][1].shape == (130, 130, 3)
+    assert not seen[0][1][20:120, 20:110].any()
+    np.testing.assert_array_equal(seen[0][1][0, 0], [120, 110, 100])
 
 
 def test_startup_rejects_missing_or_tampered_weights(tmp_path):
@@ -279,31 +272,6 @@ def test_startup_rejects_missing_or_tampered_weights(tmp_path):
     (tmp_path / name).write_bytes(b"x" * spec["size"])
     with pytest.raises(RuntimeError, match="checksum mismatch"):
         verify_models(tmp_path)
-
-
-def test_overlapping_tiles_are_merged_and_budgets_are_visible(monkeypatch):
-    runtime = object.__new__(LocalAgeProvider)
-    calls = []
-
-    def detect(view):
-        calls.append(view.shape)
-        # Same face in the overview, left tile and right tile of a 1600-wide image.
-        x = [640 * 0.64, 640, 64][len(calls) - 1]
-        scale = 0.64 if len(calls) == 1 else 1
-        row = np.zeros((1, 15), dtype=np.float32)
-        row[0, :4] = [x, 100 * scale, 100 * scale, 100 * scale]
-        row[0, 14] = 0.95
-        return row, 0
-
-    monkeypatch.setattr(runtime, "_detect_view", detect)
-    rgb = np.zeros((512, 1600, 3), dtype=np.uint8)
-    scan = runtime.scan(rgb, max_faces=32, max_tiles=16, deadline=monotonic() + 10)
-    assert len(calls) == 3
-    assert len(scan.faces) == 1
-    assert scan.faces[0].box[0] in {639, 640}
-    calls.clear()
-    scan = runtime.scan(rgb, max_faces=32, max_tiles=1, deadline=monotonic() + 10)
-    assert MinorDetectionReason.DETECTION_LIMIT in scan.reasons
 
 
 def age_app():
@@ -325,7 +293,7 @@ def test_api_and_image_error_contract(provider):
             files={"file": ("not-an-extension", image_bytes(), "application/octet-stream")},
         )
         assert response.status_code == 200
-        assert response.json()["has_suspected_minor"] is False
+        assert response.json()["decision"] == "no_minor_detected"
         invalid = client.post(
             "/api/v1/image/minors/detect", files={"file": ("fake.png", b"invalid", "image/png")}
         )
@@ -409,6 +377,8 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
 
 
 def test_slow_upload_does_not_block_inference_and_releases_upload_slot(provider, monkeypatch):
+    router_module = importlib.import_module("sonakit.capabilities.image_minor_detection.router")
+    monkeypatch.setattr(router_module, "screening_duration_hint", lambda _: 0.01)
     monkeypatch.setattr(service._settings, "image_request_timeout_seconds", 0.5)
 
     async def exercise():
@@ -531,13 +501,12 @@ def test_real_models_run_without_network(monkeypatch):
     monkeypatch.setattr(service, "_get_provider", lambda: runtime)
     blank = BytesIO()
     Image.new("RGB", (256, 256), "gray").save(blank, format="PNG")
-    with pytest.raises(CapabilityError) as error:
-        service.screen_image(blank.getvalue())
-    assert error.value.code == "minor_detection_no_face"
-    assert error.value.diagnostics["face_count"] == 0
+    empty = service.screen_image(blank.getvalue())
+    assert empty.decision == "inconclusive" and empty.face_count == 0
+    assert empty.reasons == [MinorDetectionReason.NO_ASSESSABLE_FACE]
     # Exercise real face-crop preprocessing and MiVOLO output without network access.
     rgb = np.asarray(Image.open(BytesIO(image_bytes())))
-    output = runtime.estimate(rgb, face())
+    output = runtime._infer(rgb[30:140, 30:120].copy(), None)
     assert 0 <= output <= 122
     fixture = Path(__file__).parent / "fixtures/age/astronaut.png"
     result = service.screen_image(fixture.read_bytes())
@@ -562,9 +531,9 @@ def test_exif_orientation_and_original_coordinates(provider):
     exif = Image.Exif()
     exif[274] = 6
     original.save(output, format="JPEG", exif=exif)
-    with pytest.raises(CapabilityError) as error:
-        service.screen_image(output.getvalue())
-    assert (error.value.diagnostics["width"], error.value.diagnostics["height"]) == (80, 40)
+    result = service.screen_image(output.getvalue())
+    assert (result.width, result.height) == (80, 40)
+    assert result.decision == "inconclusive"
 
 
 def test_full_application_age_request_id_and_failure_contract(monkeypatch):
@@ -593,3 +562,179 @@ def test_full_application_age_request_id_and_failure_contract(monkeypatch):
         assert failed.headers["x-request-id"] == request_id
     finally:
         client.close()
+
+
+@pytest.mark.parametrize(
+    ("age", "decision"),
+    [
+        (15.999, "minor_suspected"),
+        (16, "inconclusive"),
+        (18, "inconclusive"),
+        (19.999, "inconclusive"),
+        (20, "no_minor_detected"),
+    ],
+)
+def test_configured_evidence_band_preserves_boundary_uncertainty(provider, age, decision):
+    provider.ages = [age]
+    policy = AgePolicy(suspected_below=16, adult_from=20)
+    result = service.screen_image(image_bytes(), policy=policy)
+    assert result.decision == decision
+    assert result.analysis_complete
+    assert result.faces[0].estimated_age == age
+    assert result.suspected_below == 16 and result.adult_from == 20
+    assert (MinorDetectionReason.AGE_UNCERTAIN in result.reasons) == (decision == "inconclusive")
+    assert "has_suspected_minor" not in result.model_dump()
+
+
+@pytest.mark.parametrize(("age", "decision"), [(30, "inconclusive"), (10, "minor_suspected")])
+def test_unassessable_trusted_face_has_explicit_image_result(provider, monkeypatch, age, decision):
+    provider.ages = [age, 30]
+    real_quality = service.quality_reasons
+    monkeypatch.setattr(
+        service,
+        "quality_reasons",
+        lambda rgb, candidate, policy: (
+            [MinorDetectionReason.BLUR]
+            if candidate.box[0] == 130
+            else real_quality(rgb, candidate, policy)
+        ),
+    )
+    result = service.screen_image(image_bytes())
+    assert result.decision == decision
+    assert not result.analysis_complete
+    assert result.faces[1].estimated_age is None
+    assert provider.calls == 1
+
+
+def test_deployed_policy_is_validated_and_fingerprinted(provider, monkeypatch, tmp_path):
+    path = tmp_path / "policy.json"
+    path.write_text('{"suspected_below":16,"adult_from":20}')
+    monkeypatch.setattr(service._settings, "minor_detection_policy_path", str(path))
+    service.runtime_policy.cache_clear()
+    try:
+        provider.ages = [17]
+        result = service.screen_image(image_bytes())
+        assert result.decision == "inconclusive" and result.suspected_below == 16
+        default = service.screen_image(image_bytes(), policy=AgePolicy())
+        assert default.decision == "minor_suspected"
+        assert result.policy_version != default.policy_version
+        path.write_text('{"adult_from":17}')
+        service.runtime_policy.cache_clear()
+        with pytest.raises(RuntimeError):
+            service.validate_runtime()
+    finally:
+        service.runtime_policy.cache_clear()
+
+
+def test_default_and_explicit_policy_have_the_same_fingerprint(provider):
+    default = service.screen_image(image_bytes(), policy=AgePolicy())
+    explicit = service.screen_image(
+        image_bytes(), policy=AgePolicy.model_validate_json(AgePolicy().model_dump_json())
+    )
+    assert default.policy_version == explicit.policy_version
+
+
+def test_yolo_letterbox_and_class_aware_nms():
+    from types import SimpleNamespace
+
+    runtime = object.__new__(LocalAgeProvider)
+    # The face and person overlap, while the duplicate face should be suppressed.
+    predictions = np.array(
+        [
+            [224, 96, 128, 128, 0.01, 0.95],
+            [224, 96, 128, 128, 0.01, 0.80],
+            [224, 160, 320, 320, 0.96, 0.01],
+        ],
+        dtype=np.float32,
+    )
+
+    class Session:
+        def get_inputs(self):
+            return [SimpleNamespace(name="images")]
+
+        def run(self, _, inputs):
+            tensor = inputs["images"]
+            assert tensor.shape == (1, 3, 320, 640) and tensor.dtype == np.float32
+            assert tensor.flags.c_contiguous
+            np.testing.assert_allclose(tensor[0, :, 200, 100], [30 / 255, 20 / 255, 10 / 255])
+            return [predictions.T[None]]
+
+    runtime._detector = Session()
+    bgr = np.full((100, 200, 3), [10, 20, 30], dtype=np.uint8)
+    rows = runtime._detect(bgr, 0.4)
+    assert len(rows) == 2
+    face_row = rows[rows[:, 5] == 1][0]
+    np.testing.assert_allclose(face_row[:4], [50, 10, 90, 50], atol=0.001)
+    assert face_row[4] == pytest.approx(0.95)
+
+
+def test_yolo_association_is_one_to_one_and_tracks_unmatched_people(monkeypatch):
+    import torch
+
+    runtime = object.__new__(LocalAgeProvider)
+    runtime._torch = torch
+    rows = np.array(
+        [
+            [0, 0, 100, 140, 0.95, 0],
+            [110, 0, 200, 140, 0.92, 0],
+            [20, 10, 60, 50, 0.90, 1],
+        ],
+        dtype=np.float32,
+    )
+    monkeypatch.setattr(runtime, "_detect", lambda *_: rows)
+    scan = runtime.scan(
+        np.zeros((150, 210, 3), dtype=np.uint8), max_faces=32, deadline=monotonic() + 5
+    )
+    assert len(scan.faces) == 1 and scan.unassessed_person_count == 1
+    assert scan.faces[0].body_box == (0, 0, 100, 140)
+    assert scan.faces[0].box == (20, 10, 40, 40)
+
+
+@pytest.mark.parametrize("shape", [(1, 16384, 3), (16384, 1, 3)])
+def test_yolo_accepts_extreme_aspect_ratios(shape):
+    from types import SimpleNamespace
+
+    runtime = object.__new__(LocalAgeProvider)
+
+    class Session:
+        def get_inputs(self):
+            return [SimpleNamespace(name="images")]
+
+        def run(self, _, inputs):
+            expected = (1, 3, 32, 640) if shape[0] == 1 else (1, 3, 640, 32)
+            assert inputs["images"].shape == expected
+            return [np.zeros((1, 6, 1), dtype=np.float32)]
+
+    runtime._detector = Session()
+    assert runtime._detect(np.zeros(shape, dtype=np.uint8), 0.4).shape == (0, 6)
+
+
+def test_yolo_detection_deadline_and_face_limit_are_visible(monkeypatch):
+    import torch
+
+    runtime = object.__new__(LocalAgeProvider)
+    runtime._torch = torch
+    rows = np.array([[10, 10, 50, 50, 0.9, 1], [60, 10, 100, 50, 0.9, 1]], dtype=np.float32)
+    monkeypatch.setattr(runtime, "_detect", lambda *_: rows)
+    scan = runtime.scan(
+        np.zeros((150, 210, 3), dtype=np.uint8), max_faces=1, deadline=monotonic() + 5
+    )
+    assert len(scan.faces) == 1 and MinorDetectionReason.FACE_LIMIT in scan.reasons
+    expired = runtime.scan(
+        np.zeros((150, 210, 3), dtype=np.uint8), max_faces=1, deadline=monotonic() - 1
+    )
+    assert expired.reasons == [MinorDetectionReason.TIME_LIMIT]
+
+
+def test_unmatched_person_prevents_clearance_but_preserves_suspected_evidence(
+    provider, monkeypatch
+):
+    monkeypatch.setattr(
+        provider, "scan", lambda *args, **kwargs: FaceScan([face()], [], unassessed_person_count=1)
+    )
+    result = service.screen_image(image_bytes())
+    assert result.decision == "inconclusive" and result.unassessed_person_count == 1
+    assert not result.analysis_complete
+    assert MinorDetectionReason.UNASSESSED_PERSON in result.reasons
+    provider.ages = [12]
+    assert service.screen_image(image_bytes()).decision == "minor_suspected"

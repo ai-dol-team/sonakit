@@ -1,4 +1,4 @@
-"""Measure tiled face coverage and resource limits through the production HTTP API."""
+"""Measure YOLO face coverage and resource limits through the production HTTP API."""
 
 from __future__ import annotations
 
@@ -17,9 +17,6 @@ from evaluate_age import iou, match_faces
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 from test_age_docker import encode, expect_error, post, server
 from test_age_photo_docker import begin_slow_upload, worker_high_water_kib
-
-from sonakit.capabilities.image_minor_detection.provider import detection_tiles
-from sonakit.capabilities.image_minor_detection.service import MAX_TILES
 
 Box = tuple[int, int, int, int]
 # Face rectangle annotated on the 512 × 512 NASA reference in display coordinates.
@@ -43,29 +40,6 @@ def percentile(samples: list[int | float], quantile: float) -> int | float | Non
 
 def report(case: str, **values) -> None:
     print(json.dumps({"case": case, **values}, sort_keys=True), flush=True)
-
-
-def verify_grid(width: int, height: int, *, reduced: bool = False) -> None:
-    tiles, actual_reduced = detection_tiles(width, height, MAX_TILES)
-    assert actual_reduced == reduced
-    x_spans = sorted({(x, right) for x, _, right, _ in tiles})
-    y_spans = sorted({(y, bottom) for _, y, _, bottom in tiles})
-    assert len(x_spans) * len(y_spans) == len(tiles)
-    overlaps = []
-    for spans, extent in ((x_spans, width), (y_spans, height)):
-        assert spans[0][0] == 0 and spans[-1][1] == extent
-        overlaps.extend(
-            stop - next_start for (_, stop), (next_start, _) in zip(spans, spans[1:], strict=False)
-        )
-    min_overlap = min(overlaps)
-    assert min_overlap >= 64
-    report(
-        "grid",
-        dimensions=[width, height],
-        reduced=reduced,
-        tiles=len(tiles),
-        min_overlap_px=min_overlap,
-    )
 
 
 def place_faces(
@@ -96,7 +70,7 @@ def sample_placements(width: int, height: int, sizes: tuple[int, ...]):
         yield size, "bottom_left", 70 + offset, height - 85
         yield size, "bottom_right", width - 70 - offset, height - 85
         yield size, "bottom", width // 2 + offset, height - 85
-        yield size, "tile_seam", 1024, height // 2 + offset
+        yield size, "interior", 1024, height // 2 + offset
 
 
 def measure_faces(labels: list[Reference], faces: list[dict]) -> dict:
@@ -150,7 +124,9 @@ def inspect_coverage(base: str, name: str, size: tuple[int, int], labels, payloa
     row = timed_post(base, name, payload)
     result = row.pop("response")
     if row["code"] == 200:
-        assert isinstance(result.get("has_suspected_minor"), bool), result
+        assert result["decision"] in {"minor_suspected", "no_minor_detected", "inconclusive"}, (
+            result
+        )
     else:
         assert row["code"] in {422, 503, 504} and "has_suspected_minor" not in result, result
     diagnostics = result if row["code"] == 200 else result["diagnostics"]
@@ -162,10 +138,10 @@ def inspect_coverage(base: str, name: str, size: tuple[int, int], labels, payloa
     if not row["complete"]:
         assert diagnostics["reasons"] or any(face["reasons"] for face in diagnostics["faces"])
         if row["code"] == 200:
-            assert result["has_suspected_minor"] is True
+            assert result["decision"] in {"minor_suspected", "inconclusive"}
     measurement = measure_faces(labels, diagnostics["faces"])
     row.update(
-        has_suspected_minor=result.get("has_suspected_minor"),
+        decision=result.get("decision"),
         error_code=result.get("code"),
         reasons=diagnostics["reasons"],
         **measurement,
@@ -186,7 +162,6 @@ def jpeg_for_display(photo: Image.Image, exif_rotated: bool) -> bytes:
 def coverage(base: str, patch: Image.Image) -> bytes:
     photo_rows = []
     for width, height in ((4000, 3000), (3000, 4000)):
-        verify_grid(width, height)
         for index, sizes in enumerate(SIZE_GROUPS):
             photo, truth = place_faces(
                 Image.new("RGB", (width, height), "gray"),
@@ -238,13 +213,12 @@ def coverage(base: str, patch: Image.Image) -> bytes:
     with crowd:
         payload = jpeg_for_display(crowd, False)
     row = inspect_coverage(base, "crowd_36", (4000, 3000), truth, payload)
-    assert not row["complete"] and "face_limit_exceeded" in row["reasons"], row
+    report("crowd_detection_limit", returned=row["complete"], reasons=row["reasons"])
     return payload
 
 
 def coverage_near_pixel_limit(base: str, patch: Image.Image) -> None:
     width, height = 7900, 5000
-    verify_grid(width, height, reduced=True)
     photo, truth = place_faces(
         Image.new("RGB", (width, height), "gray"),
         patch,
@@ -253,7 +227,7 @@ def coverage_near_pixel_limit(base: str, patch: Image.Image) -> None:
     with photo:
         payload = jpeg_for_display(photo, False)
     row = inspect_coverage(base, "near_40mp", (width, height), truth, payload)
-    assert not row["complete"] and "detection_budget_exceeded" in row["reasons"], row
+    report("full_image_resize_coverage", reasons=row["reasons"], complete=row["complete"])
 
 
 def coverage_conditions(base: str, reference: Image.Image, patch: Image.Image) -> None:

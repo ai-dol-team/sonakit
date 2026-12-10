@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import threading
+from functools import lru_cache
 from pathlib import Path
 from time import monotonic
 
@@ -20,20 +22,18 @@ from sonakit.media.images import (
 )
 
 from .models import (
-    AGE_THRESHOLD,
     DEFAULT_POLICY,
     AgePolicy,
     FaceScreeningResult,
-    MinorDetectionDiagnostics,
     MinorDetectionReason,
     MinorDetectionResponse,
+    ScreeningDecision,
 )
 from .provider import (
     ASSETS,
     MODEL_VERSION,
     FaceScan,
     LocalAgeProvider,
-    detection_tiles,
     quality_reasons,
 )
 
@@ -41,9 +41,8 @@ _settings = get_settings()
 _provider: LocalAgeProvider | None = None
 _provider_lock = threading.Lock()
 MAX_FACES = 32
-MAX_TILES = 20
 logger = structlog.get_logger(__name__)
-POLICY_VERSION = "mivolo-v2-face-only-heuristic-v2-minor18-quality64"
+POLICY_VERSION = "yolov8x-mivolo-v2-face-body-screening-v1"
 
 _DECODE_SECONDS_PER_MEGAPIXEL = {
     ImageFormat.JPEG: 0.005,
@@ -54,11 +53,9 @@ _DECODE_SECONDS_PER_MEGAPIXEL = {
 
 
 def screening_duration_hint(image: PreparedImage) -> float:
-    width, height = image.size
-    tiles, _ = detection_tiles(width, height, MAX_TILES)
     decode_seconds = _DECODE_SECONDS_PER_MEGAPIXEL[image.source_format] * image.pixels / 1e6
     # The initial estimate includes one age inference. Candidate count is only known after scanning.
-    return 0.32 + 0.08 * len(tiles) + decode_seconds
+    return 1.0 + decode_seconds
 
 
 def _get_provider() -> LocalAgeProvider:
@@ -71,8 +68,15 @@ def _get_provider() -> LocalAgeProvider:
         return _provider
 
 
+@lru_cache
+def runtime_policy() -> AgePolicy:
+    path = _settings.minor_detection_policy_path
+    return AgePolicy.model_validate_json(Path(path).read_bytes()) if path else DEFAULT_POLICY
+
+
 def validate_runtime() -> None:
     try:
+        runtime_policy()
         _get_provider()
     except Exception as exc:
         raise RuntimeError(
@@ -81,8 +85,9 @@ def validate_runtime() -> None:
 
 
 def screen_image(
-    data: bytes | PreparedImage, *, policy: AgePolicy = DEFAULT_POLICY, deadline: float = math.inf
+    data: bytes | PreparedImage, *, policy: AgePolicy | None = None, deadline: float = math.inf
 ) -> MinorDetectionResponse:
+    policy = policy or runtime_policy()
     started = monotonic()
     deadline = min(deadline, started + _settings.image_request_timeout_seconds)
     try:
@@ -127,7 +132,7 @@ def screen_image(
             scan = provider.scan(
                 rgb,
                 max_faces=MAX_FACES,
-                max_tiles=MAX_TILES,
+                min_score=policy.min_detection_score,
                 deadline=deadline,
             )
             logger.info(
@@ -173,7 +178,11 @@ def screen_image(
                     age = None
             faces.append(
                 FaceScreeningResult(
-                    box=face.box, detection_score=face.score, reasons=issues, estimated_age=age
+                    box=face.box,
+                    body_box=face.body_box,
+                    detection_score=face.score,
+                    reasons=issues,
+                    estimated_age=age,
                 )
             )
         logger.info(
@@ -186,32 +195,58 @@ def screen_image(
         )
     except Exception:
         raise CapabilityError("age_inference_failed", "Local age inference failed.", 503) from None
+    if scan.unassessed_person_count:
+        reasons.append(MinorDetectionReason.UNASSESSED_PERSON)
     complete = not reasons and all(face.estimated_age is not None for face in faces)
     if not faces:
-        reasons.append(MinorDetectionReason.NO_FACE)
-    diagnostics = MinorDetectionDiagnostics(
+        reasons.append(MinorDetectionReason.NO_ASSESSABLE_FACE)
+    suspected = any(
+        face.estimated_age is not None and face.estimated_age < policy.suspected_below
+        for face in faces
+    )
+    adult = (
+        complete and bool(faces) and all(face.estimated_age >= policy.adult_from for face in faces)
+    )
+    decision = ScreeningDecision.INCONCLUSIVE
+    if suspected:
+        decision = ScreeningDecision.MINOR_SUSPECTED
+    elif adult:
+        decision = ScreeningDecision.NO_MINOR_DETECTED
+    else:
+        reasons.extend(reason for face in faces for reason in face.reasons)
+        if any(
+            face.estimated_age is not None
+            and policy.suspected_below <= face.estimated_age < policy.adult_from
+            for face in faces
+        ):
+            reasons.append(MinorDetectionReason.AGE_UNCERTAIN)
+        if scan.reasons:
+            reasons.append(MinorDetectionReason.PARTIAL_COVERAGE)
+    policy_digest = hashlib.sha256(policy.model_dump_json().encode()).hexdigest()[:12]
+    result = MinorDetectionResponse(
+        decision=decision,
         width=decoded.image.width,
         height=decoded.image.height,
+        suspected_below=policy.suspected_below,
+        adult_from=policy.adult_from,
         face_count=len(faces),
+        unassessed_person_count=scan.unassessed_person_count,
         analysis_complete=complete,
         reasons=list(dict.fromkeys(reasons)),
         faces=faces,
         model_version=MODEL_VERSION,
-        policy_version=POLICY_VERSION,
+        policy_version=f"{POLICY_VERSION}-{policy_digest}",
     )
-    suspected = any(
-        face.estimated_age is not None and face.estimated_age < AGE_THRESHOLD for face in faces
-    )
-    fields = diagnostics.model_dump(mode="json")
-    if suspected or (complete and faces):
-        return MinorDetectionResponse(**fields, has_suspected_minor=suspected)
+    # Preserve useful suspected evidence even if a later native stage could not finish.
+    if suspected:
+        return result
     if MinorDetectionReason.TIME_LIMIT in reasons:
         raise CapabilityError(
             "minor_detection_timeout",
             "Screening exceeded the processing deadline.",
             504,
             reason=MinorDetectionReason.TIME_LIMIT,
-            diagnostics=fields,
+            diagnostics=result.model_dump(mode="json"),
         )
     if MinorDetectionReason.INFERENCE_FAILED in reasons:
         raise CapabilityError(
@@ -219,26 +254,6 @@ def screen_image(
             "Local age inference failed.",
             503,
             reason=MinorDetectionReason.INFERENCE_FAILED,
-            diagnostics=fields,
+            diagnostics=result.model_dump(mode="json"),
         )
-    if reasons and reasons[0] != MinorDetectionReason.NO_FACE:
-        raise CapabilityError(
-            "minor_detection_coverage",
-            "Screening exceeded a coverage or face limit.",
-            503,
-            reason=reasons[0],
-            diagnostics=fields,
-        )
-    if not faces:
-        raise CapabilityError(
-            "minor_detection_no_face",
-            "No face was available for screening.",
-            422,
-            diagnostics=fields,
-        )
-    raise CapabilityError(
-        "minor_detection_face_quality",
-        "At least one detected face could not be assessed.",
-        422,
-        diagnostics=fields,
-    )
+    return result

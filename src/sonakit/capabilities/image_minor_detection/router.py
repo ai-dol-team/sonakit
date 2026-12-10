@@ -30,20 +30,19 @@ router = APIRouter()
         "The URL must respond directly without a redirect. "
         "The format is detected from the file contents. Export a Live Photo key photo "
         "or convert ProRAW/DNG and unsupported encodings to JPEG. Resize photos above "
-        "40 megapixels with default settings. Coverage is detected_faces_only. "
-        "Returns has_suspected_minor=true as soon as an eligible face has an estimate below 18, "
-        "including when another assessment cannot complete. Returns has_suspected_minor=false "
-        "after the planned scan and all estimates complete, with at least one estimate and "
-        "every estimate at or above 18. A photo with no face or an unassessed face yields 422 "
-        "unless the photo already has a suspected minor. Timeouts and overload require "
-        "review or a retry. Estimated age and face detection scores are diagnostic values "
-        "under an uncalibrated screening policy."
+        "40 megapixels with default settings. Coverage is detected_faces_and_persons. "
+        "Returns decision=minor_suspected when any trusted face meets the suspected threshold, "
+        "decision=no_minor_detected when all detected people have sufficient adult evidence, "
+        "or decision=inconclusive when no face is assessable or evidence is incomplete. "
+        "All completed screenings return HTTP 200. Detection and age thresholds are deployed "
+        "as one versioned policy. Timeouts, overload and inference failures use error responses. "
+        "Estimated ages are diagnostic regression values under an uncalibrated policy."
     ),
     responses={
         **IMAGE_ERROR_RESPONSES,
         200: {
             "description": (
-                "Boolean screening result. An existing suspected minor takes precedence "
+                "Screening decision and face diagnostics. A suspected minor takes precedence "
                 "when scheduled work stops before completion."
             ),
         },
@@ -60,7 +59,7 @@ router = APIRouter()
         502: {"model": ErrorResponse, "description": "Could not download a remote image."},
         422: {
             "model": MinorDetectionErrorResponse,
-            "description": "No face was found or a detected face could not pass quality gates.",
+            "description": "Required source fields or input parameters are invalid.",
         },
         503: {
             "model": MinorDetectionErrorResponse,
