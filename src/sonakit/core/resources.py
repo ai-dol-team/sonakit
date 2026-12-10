@@ -31,7 +31,7 @@ T = TypeVar("T")
 # Initial execution estimates are in seconds at the requested native parallelism.
 _COST = {
     "image_probe": (0.25, 0.01),
-    "image_minor_screening": (1.0, 0.35),
+    "image_minor_detection": (1.0, 0.35),
     "nudity_detect": (1.0, 0.15),
     "nudity_censor": (1.0, 0.18),
     "image_watermark": (1.0, 0.1),
@@ -59,6 +59,7 @@ class Job:
     kind: str
     demand: Demand
     deadline: float
+    duration_hint: float
     queue_ms: int = 0
     started: float = 0
     observed: bool = False
@@ -128,7 +129,7 @@ class Scheduler:
         self._changed = Event()
         self._waiting: deque[Job] = deque()
         self._active: set[Lease] = set()
-        self._latency: dict[str, float] = {}
+        self._latency_factor: dict[str, float] = {}
         self._recent_slow_until = 0.0
         self._growth_after = now + 1.0
         # The scheduler already owns admission to the pool.
@@ -166,8 +167,8 @@ class Scheduler:
     def _cpu(self, demand: Demand) -> float:
         return min(self.sample.cpus, demand.cpu)
 
-    def estimate(self, kind: str) -> float:
-        return self._latency.get(kind, _COST.get(kind, (1.0, 0.0))[1])
+    def estimate(self, job: Job) -> float:
+        return job.duration_hint * self._latency_factor.get(job.kind, 1.0)
 
     def _fits(self, job: Job) -> bool:
         demand = job.demand
@@ -235,28 +236,30 @@ class Scheduler:
             return
         job.observed = True
         elapsed = monotonic() - job.started
-        if job.kind in _COST:
-            baseline = self._latency.get(job.kind)
+        if job.duration_hint:
+            baseline = self._latency_factor.get(job.kind)
             if not job.overlapped:
-                self._latency[job.kind] = (
-                    elapsed if baseline is None else baseline * 0.8 + elapsed * 0.2
+                factor = elapsed / job.duration_hint
+                self._latency_factor[job.kind] = (
+                    factor if baseline is None else baseline * 0.8 + factor * 0.2
                 )
-            elif baseline is not None and elapsed > baseline * 2 + 0.05:
+            elif baseline is not None and elapsed > self.estimate(job) * 2 + 0.05:
                 self._recent_slow_until = monotonic() + 3.0
         logger.info(
             "resource.stage.completed",
             stage=job.kind,
             queue_ms=job.queue_ms,
             duration_ms=round(elapsed * 1000),
+            initial_estimate_ms=round(job.duration_hint * 1000),
         )
 
     def _wait_estimate(self, job: Job, now: float) -> float:
         if not job.demand.cpu:
             return 0.0
-        queued = sum(self._cpu(item.demand) * self.estimate(item.kind) for item in self._waiting)
+        queued = sum(self._cpu(item.demand) * self.estimate(item) for item in self._waiting)
         running = sum(
             self._cpu(item.job.demand)
-            * max(0.0, self.estimate(item.job.kind) - (now - item.job.started))
+            * max(0.0, self.estimate(item.job) - (now - item.job.started))
             for item in self._active
         )
         return (queued + running) / max(self._target_cpu, self._cpu(job.demand))
@@ -276,7 +279,7 @@ class Scheduler:
         if now >= job.deadline:
             raise busy_error("queue_timeout")
         if not self._waiting and self._fits(job):
-            if now + self.estimate(job.kind) >= job.deadline:
+            if now + self.estimate(job) >= job.deadline:
                 raise busy_error("deadline_prediction")
             return self._start(job, now)
         if job.demand.disk > self.sample.disk:
@@ -288,7 +291,7 @@ class Scheduler:
             > 2 * self.sample.memory_limit
         ):
             raise busy_error("queue_full")
-        if now + self._wait_estimate(job, now) + self.estimate(job.kind) >= job.deadline:
+        if now + self._wait_estimate(job, now) + self.estimate(job) >= job.deadline:
             raise busy_error("deadline_prediction")
 
         self._waiting.append(job)
@@ -296,7 +299,7 @@ class Scheduler:
             while (now := monotonic()) < job.deadline:
                 self.refresh(now)
                 if self._next() is job:
-                    if now + self.estimate(job.kind) >= job.deadline:
+                    if now + self.estimate(job) >= job.deadline:
                         raise busy_error("deadline_prediction")
                     if self._waiting[0] is not job:
                         self._waiting[0].bypasses += 1
@@ -324,8 +327,13 @@ class Scheduler:
         fds: int = 0,
         disk: int = 0,
         deadline: float | None = None,
+        duration_hint: float | None = None,
     ) -> AsyncIterator[Lease]:
-        job = Job(kind, Demand(memory, cpu, connections, fds, disk), deadline or math.inf)
+        if duration_hint is None:
+            duration_hint = _COST.get(kind, (1.0, 0.0))[1]
+        job = Job(
+            kind, Demand(memory, cpu, connections, fds, disk), deadline or math.inf, duration_hint
+        )
         lease = await self._acquire(job)
         try:
             yield lease
@@ -390,11 +398,14 @@ async def run_work(
     deadline: float | None = None,
     retain_output: bool = True,
     require_on_time: bool = False,
+    duration_hint: float | None = None,
 ) -> T:
     scheduler = get_scheduler()
     cpu = _COST[kind][0]
     deadline = deadline if deadline is not None else request_deadline(request)
-    async with scheduler.stage(kind, memory=memory, cpu=cpu, deadline=deadline) as lease:
+    async with scheduler.stage(
+        kind, memory=memory, cpu=cpu, deadline=deadline, duration_hint=duration_hint
+    ) as lease:
         result = await to_thread.run_sync(work, limiter=scheduler.worker_threads)
         if require_on_time and monotonic() >= deadline:
             raise CapabilityError(

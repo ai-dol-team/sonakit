@@ -14,9 +14,9 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from sonakit.capabilities.image_minor_screening import MODULE, service
-from sonakit.capabilities.image_minor_screening.models import MinorScreeningReason
-from sonakit.capabilities.image_minor_screening.provider import (
+from sonakit.capabilities.image_minor_detection import MODULE, service
+from sonakit.capabilities.image_minor_detection.models import MinorDetectionReason
+from sonakit.capabilities.image_minor_detection.provider import (
     ASSETS,
     MANIFEST,
     FaceCandidate,
@@ -28,6 +28,7 @@ from sonakit.capabilities.image_minor_screening.provider import (
     verify_sources,
 )
 from sonakit.core.errors import CapabilityError
+from sonakit.core.resource_middleware import ResourceMiddleware
 from sonakit.core.resources import get_scheduler
 
 
@@ -72,47 +73,100 @@ def provider(monkeypatch):
 @pytest.mark.parametrize(
     ("ages", "expected"),
     [
-        ([], "unknown"),
-        ([30], "no_minor_detected"),
-        ([10], "minor_suspected"),
-        ([17], "unknown"),
-        ([18], "unknown"),
-        ([24], "unknown"),
-        ([30, 10], "minor_suspected"),
-        ([30, 18], "unknown"),
+        ([30], False),
+        ([17.99], True),
+        ([18.00], False),
+        ([18.01], False),
+        ([30, 17.99], True),
+        ([30, 18.00], False),
     ],
 )
-def test_three_state_aggregation(provider, ages, expected):
+def test_binary_screening_through_application(provider, ages, expected):
+    from sonakit.app import app
+
     provider.ages = ages
-    result = service.screen_image(image_bytes())
-    assert result.status == expected
-    assert result.face_count == len(ages)
-    assert result.coverage == "detected_faces_only"
-    assert result.policy_calibrated is False
-    if not ages:
-        assert result.reasons == [MinorScreeningReason.NO_FACE]
+    client = TestClient(app, headers={"X-Request-ID": "4bf92f35-77b3-4daa-b3ce-929d0e0e4736"})
+    try:
+        response = client.post(
+            "/api/v1/image/minors/detect",
+            content=image_bytes(),
+            headers={"Content-Type": "image/png"},
+        )
+    finally:
+        client.close()
+    assert response.status_code == 200, response.json()
+    result = response.json()
+    assert result["has_suspected_minor"] is expected
+    assert result["analysis_complete"] and result["face_count"] == len(ages)
+    assert result["coverage"] == "detected_faces_only" and result["policy_calibrated"] is False
+    assert "status" not in result and all("status" not in face for face in result["faces"])
+
+
+@pytest.mark.parametrize(("first_age", "http_status"), [(17.99, 200), (18.0, 504)])
+def test_partial_result_through_application(provider, monkeypatch, first_age, http_status):
+    from sonakit.app import app
+
+    provider.ages = [first_age, 30]
+    elapsed = [0.0]
+    monkeypatch.setattr(service, "monotonic", lambda: elapsed[0])
+    estimate = provider.estimate
+
+    def slow_second_estimate(rgb, candidate):
+        age = estimate(rgb, candidate)
+        if provider.calls == 2:
+            elapsed[0] = 1000
+        return age
+
+    monkeypatch.setattr(provider, "estimate", slow_second_estimate)
+    request_id = "4bf92f35-77b3-4daa-b3ce-929d0e0e4736"
+    client = TestClient(app, headers={"X-Request-ID": request_id})
+    try:
+        response = client.post(
+            "/api/v1/image/minors/detect",
+            content=image_bytes(),
+            headers={"Content-Type": "image/png"},
+        )
+    finally:
+        client.close()
+    body = response.json()
+    assert response.status_code == http_status, body
+    if http_status == 200:
+        assert body["has_suspected_minor"] is True
+        diagnostics = body
+    else:
+        assert "has_suspected_minor" not in body
+        assert body["code"] == "minor_detection_timeout" and body["request_id"] == request_id
+        diagnostics = body["diagnostics"]
+    assert diagnostics["analysis_complete"] is False
+    assert "processing_budget_exceeded" in diagnostics["reasons"]
+    assert diagnostics["faces"][1]["estimated_age"] is None
 
 
 @pytest.mark.parametrize(
-    "reason", [MinorScreeningReason.FACE_LIMIT, MinorScreeningReason.DETECTION_LIMIT]
+    "reason", [MinorDetectionReason.FACE_LIMIT, MinorDetectionReason.DETECTION_LIMIT]
 )
-def test_incomplete_analysis_never_clears_adults(provider, reason):
+def test_incomplete_analysis_preserves_only_suspected_evidence(provider, reason):
     provider.reasons = [reason]
-    result = service.screen_image(image_bytes())
-    assert result.status == "unknown"
-    assert result.analysis_complete is False
+    with pytest.raises(CapabilityError) as error:
+        service.screen_image(image_bytes())
+    assert error.value.status_code == 503
+    assert error.value.reason == reason
+    assert error.value.diagnostics["analysis_complete"] is False
     provider.ages = [10]
-    assert service.screen_image(image_bytes()).status == "minor_suspected"
+    result = service.screen_image(image_bytes())
+    assert result.has_suspected_minor is True and not result.analysis_complete
 
 
 def test_quality_failure_skips_age_inference(provider):
     output = BytesIO()
     Image.new("RGB", (320, 240), "white").save(output, format="PNG")
-    result = service.screen_image(output.getvalue())
-    assert result.status == "unknown"
-    assert MinorScreeningReason.BLUR in result.faces[0].reasons
-    assert MinorScreeningReason.LIGHT in result.faces[0].reasons
-    assert result.faces[0].estimated_age is None
+    with pytest.raises(CapabilityError) as error:
+        service.screen_image(output.getvalue())
+    assert error.value.code == "minor_detection_face_quality"
+    failed_face = error.value.diagnostics["faces"][0]
+    assert MinorDetectionReason.BLUR in failed_face["reasons"]
+    assert MinorDetectionReason.LIGHT in failed_face["reasons"]
+    assert failed_face["estimated_age"] is None
     assert provider.calls == 0
 
 
@@ -120,15 +174,15 @@ def test_quality_geometry_and_size_gates():
     rgb = np.asarray(Image.open(BytesIO(image_bytes())))
     small = FaceCandidate((30, 30, 20, 20), 0.9, face().landmarks, True)
     issues = quality_reasons(rgb, small)
-    assert MinorScreeningReason.SMALL in issues
-    assert MinorScreeningReason.CLIPPED in issues
-    assert MinorScreeningReason.POSE in issues
+    assert MinorDetectionReason.SMALL in issues
+    assert MinorDetectionReason.CLIPPED in issues
+    assert MinorDetectionReason.POSE in issues
     points = face().landmarks.copy()
     points[2, 0] += 30
-    assert MinorScreeningReason.POSE in quality_reasons(rgb, FaceCandidate(face().box, 0.9, points))
+    assert MinorDetectionReason.POSE in quality_reasons(rgb, FaceCandidate(face().box, 0.9, points))
 
 
-def test_time_budget_marks_skipped_faces_unknown(provider, monkeypatch):
+def test_time_budget_errors_when_no_evidence_was_obtained(provider, monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(service, "monotonic", lambda: clock[0])
 
@@ -137,10 +191,11 @@ def test_time_budget_marks_skipped_faces_unknown(provider, monkeypatch):
         return FaceScan([face()], [])
 
     monkeypatch.setattr(provider, "scan", slow_scan)
-    result = service.screen_image(image_bytes())
-    assert result.status == "unknown"
-    assert not result.analysis_complete
-    assert MinorScreeningReason.TIME_LIMIT in result.reasons
+    with pytest.raises(CapabilityError) as error:
+        service.screen_image(image_bytes())
+    assert error.value.status_code == 504
+    assert not error.value.diagnostics["analysis_complete"]
+    assert MinorDetectionReason.TIME_LIMIT in error.value.diagnostics["reasons"]
     assert provider.calls == 0
 
 
@@ -158,21 +213,6 @@ def test_backend_errors_are_503_not_empty_success(provider, monkeypatch):
     with pytest.raises(CapabilityError) as error:
         service.screen_image(image_bytes())
     assert error.value.code == "age_unavailable"
-
-
-@pytest.mark.parametrize(
-    ("age", "expected"),
-    [
-        (15.99, "minor_suspected"),
-        (16, "unknown"),
-        (18, "unknown"),
-        (24.99, "unknown"),
-        (25, "no_minor_detected"),
-    ],
-)
-def test_age_regression_policy_boundaries(age, expected):
-    status, _ = service.classify(age)
-    assert status == expected
 
 
 @pytest.mark.parametrize(
@@ -253,7 +293,7 @@ def test_overlapping_tiles_are_merged_and_budgets_are_visible(monkeypatch):
         row = np.zeros((1, 15), dtype=np.float32)
         row[0, :4] = [x, 100 * scale, 100 * scale, 100 * scale]
         row[0, 14] = 0.95
-        return row
+        return row, 0
 
     monkeypatch.setattr(runtime, "_detect_view", detect)
     rgb = np.zeros((512, 1600, 3), dtype=np.uint8)
@@ -263,11 +303,12 @@ def test_overlapping_tiles_are_merged_and_budgets_are_visible(monkeypatch):
     assert scan.faces[0].box[0] in {639, 640}
     calls.clear()
     scan = runtime.scan(rgb, max_faces=32, max_tiles=1, deadline=monotonic() + 10)
-    assert MinorScreeningReason.DETECTION_LIMIT in scan.reasons
+    assert MinorDetectionReason.DETECTION_LIMIT in scan.reasons
 
 
 def age_app():
     app = FastAPI()
+    app.add_middleware(ResourceMiddleware, paths=frozenset({"/api/v1/image/minors/detect"}))
     app.include_router(MODULE.router, prefix=f"/api/v1{MODULE.prefix}")
 
     @app.exception_handler(CapabilityError)
@@ -280,20 +321,20 @@ def age_app():
 def test_api_and_image_error_contract(provider):
     with TestClient(age_app()) as client:
         response = client.post(
-            "/api/v1/image/minor/screen",
+            "/api/v1/image/minors/detect",
             files={"file": ("not-an-extension", image_bytes(), "application/octet-stream")},
         )
         assert response.status_code == 200
-        assert response.json()["status"] == "no_minor_detected"
+        assert response.json()["has_suspected_minor"] is False
         invalid = client.post(
-            "/api/v1/image/minor/screen", files={"file": ("fake.png", b"invalid", "image/png")}
+            "/api/v1/image/minors/detect", files={"file": ("fake.png", b"invalid", "image/png")}
         )
         assert invalid.status_code == 400
         assert invalid.json()["code"] == "invalid_image"
 
 
 def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch):
-    router = importlib.import_module("sonakit.capabilities.image_minor_screening.router")
+    router = importlib.import_module("sonakit.capabilities.image_minor_detection.router")
     monkeypatch.setattr(service._settings, "image_request_timeout_seconds", 2.0)
     release = threading.Event()
     app = age_app()
@@ -322,7 +363,7 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
 
                 async def post():
                     response = await client.post(
-                        "/api/v1/image/minor/screen", files={"file": ("x.png", image_bytes())}
+                        "/api/v1/image/minors/detect", files={"file": ("x.png", image_bytes())}
                     )
                     assert response.status_code == 200
 
@@ -336,7 +377,7 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
                                 service._settings, "image_request_timeout_seconds", 0.3
                             )
                             busy = await client.post(
-                                "/api/v1/image/minor/screen",
+                                "/api/v1/image/minors/detect",
                                 files={"file": ("x.png", image_bytes())},
                             )
                         assert busy.status_code == 503
@@ -349,7 +390,7 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
                             yield b"invalid multipart data"
 
                         invalid = await client.post(
-                            "/api/v1/image/minor/screen",
+                            "/api/v1/image/minors/detect",
                             content=invalid_body(),
                             headers={"Content-Type": "multipart/form-data; boundary=test"},
                         )
@@ -386,25 +427,25 @@ def test_slow_upload_does_not_block_inference_and_releases_upload_slot(provider,
 
             async def upload():
                 response = await client.post(
-                    "/api/v1/image/minor/screen",
+                    "/api/v1/image/minors/detect",
                     content=slow_body(),
                     headers={"Content-Type": "multipart/form-data; boundary=test"},
                 )
                 assert response.status_code == 408
-                assert response.json()["code"] == "age_upload_timeout"
+                assert response.json()["code"] == "upload_timeout"
                 timed_out.set()
 
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(upload)
                 await started.wait()
                 fast = await client.post(
-                    "/api/v1/image/minor/screen", files={"file": ("x.png", payload)}
+                    "/api/v1/image/minors/detect", files={"file": ("x.png", payload)}
                 )
                 assert fast.status_code == 200
                 assert not timed_out.is_set()
 
             recovered = await client.post(
-                "/api/v1/image/minor/screen", files={"file": ("x.png", payload)}
+                "/api/v1/image/minors/detect", files={"file": ("x.png", payload)}
             )
             assert recovered.status_code == 200
             assert provider.calls == 2
@@ -413,7 +454,7 @@ def test_slow_upload_does_not_block_inference_and_releases_upload_slot(provider,
 
 
 def test_disconnected_queued_request_releases_its_buffer_without_inference(provider, monkeypatch):
-    router = importlib.import_module("sonakit.capabilities.image_minor_screening.router")
+    router = importlib.import_module("sonakit.capabilities.image_minor_detection.router")
     payload = image_bytes()
     prefix = b'--photo\r\nContent-Disposition: form-data; name="file"; filename="test.png"\r\n\r\n'
     body = prefix + payload + b"\r\n--photo--\r\n"
@@ -490,9 +531,10 @@ def test_real_models_run_without_network(monkeypatch):
     monkeypatch.setattr(service, "_get_provider", lambda: runtime)
     blank = BytesIO()
     Image.new("RGB", (256, 256), "gray").save(blank, format="PNG")
-    result = service.screen_image(blank.getvalue())
-    assert result.status == "unknown"
-    assert result.face_count == 0
+    with pytest.raises(CapabilityError) as error:
+        service.screen_image(blank.getvalue())
+    assert error.value.code == "minor_detection_no_face"
+    assert error.value.diagnostics["face_count"] == 0
     # Exercise real face-crop preprocessing and MiVOLO output without network access.
     rgb = np.asarray(Image.open(BytesIO(image_bytes())))
     output = runtime.estimate(rgb, face())
@@ -520,8 +562,9 @@ def test_exif_orientation_and_original_coordinates(provider):
     exif = Image.Exif()
     exif[274] = 6
     original.save(output, format="JPEG", exif=exif)
-    result = service.screen_image(output.getvalue())
-    assert (result.width, result.height) == (80, 40)
+    with pytest.raises(CapabilityError) as error:
+        service.screen_image(output.getvalue())
+    assert (error.value.diagnostics["width"], error.value.diagnostics["height"]) == (80, 40)
 
 
 def test_full_application_age_request_id_and_failure_contract(monkeypatch):
@@ -535,12 +578,12 @@ def test_full_application_age_request_id_and_failure_contract(monkeypatch):
     client = TestClient(app)
     try:
         missing_id = client.post(
-            "/api/v1/image/minor/screen", files={"file": ("source.png", image_bytes())}
+            "/api/v1/image/minors/detect", files={"file": ("source.png", image_bytes())}
         )
         assert missing_id.status_code == 400
         request_id = "4bf92f35-77b3-4daa-b3ce-929d0e0e4736"
         failed = client.post(
-            "/api/v1/image/minor/screen",
+            "/api/v1/image/minors/detect",
             files={"file": ("source.png", image_bytes())},
             headers={"X-Request-ID": request_id},
         )

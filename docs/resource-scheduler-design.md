@@ -61,7 +61,7 @@
 
 历史年龄检测压测使用另一组输入和并发组合，并单独记录。 [历史记录](image-age-validation.md#资源边界复测)
 
-## 本地 Docker 复测
+## 共享调度器初版 Docker 复测
 
 使用实际 Gunicorn 单 worker 和生产镜像。每档配额发起三轮，每轮同时提交六笔请求。每轮包含小 JPEG、4000×3000 HEIC、公网 HTTPS 图片 URL、NudeNet 裸露检测、图片压缩和 FFmpeg 视频抽帧。整个混合负载期间保持一条未上传完成的连接，关闭后再提交一笔年龄检测验证恢复。表内吞吐和延迟以每档 18 笔混合请求为样本。
 
@@ -85,13 +85,42 @@
 | FFprobe | 56 / 1395 | 44 / 2687 |
 | FFmpeg 抽帧 | 62 / 2868 | 48 / 4174 |
 
-成功 P95 和 P99 在这组样本中都取到最慢一笔。HEIC 由公开样片编码生成，公网 HTTPS 的下载时延随网络变化。各阶段的估算会按运行数据更新。长时间生产负载下的吞吐、尾延迟、故障恢复和控制参数仍待目标环境验收。
+成功 P95 和 P99 在这组样本中都取到最慢一笔。HEIC 由公开样片编码生成，公网 HTTPS 的下载时延随网络变化。初版使用提交 `f409732` 中的脚本。长时间生产负载下的吞吐、尾延迟、故障恢复和控制参数仍待目标环境验收。
+
+## 未成年人检测混合负载复测
+
+在本地 Docker 的 4 vCPU、2 GiB 容器中，每次只运行一个服务副本。测试脚本先串行提交各三份单脸、双脸、四脸 JPEG，再用六个客户端连续提交七轮、共 56 笔混合请求。混合请求包含小 JPEG、4000×3000 HEIC、公网 HTTPS 图片、双脸 JPEG、四脸 JPEG、NudeNet、图片压缩和 FFmpeg 抽帧。并行保留一条慢上传连接，服务的上传读空闲时限生效。突发测试另起服务进程，用 650 ms 图片请求总时限同时发送 12 笔单脸请求，再用二维码请求验证恢复。
+
+序列由公开样片、其 HEIC 编码与两种拼接图组成。估龄人脸数反映实际送入模型的同一张脸的重复次数。公网取源和容器运行环境会影响延迟。报告中的 200 完整成功率按全部请求计算，内存峰值包含测试进程及容器内的素材准备。
+
+| 镜像 | 完整成功 | 完整请求/秒 | 成功 P95 / P99 | 检测任务排队 / 执行 P95 | 内存峰值 | OOM / OOM kill |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 基线 `7af0e08` | 56/56 | 1.057 | 9.00 / 10.73 秒 | 4.02 / 3.29 秒 | 1.49 GiB | 0 / 0 |
+| `minor-detection-final` | 49/56 | 1.021 | 8.11 / 10.72 秒 | 3.74 / 3.46 秒 | 1.54 GiB | 0 / 0 |
+
+两轮混合负载均无 503。新版的七笔大 HEIC 完成了扫描和可用人脸估龄，其余人脸质量证据不足，返回 `422 / minor_detection_face_quality`。检测任务的排队和执行 P95 均包含这七笔，新版成功吞吐按返回完整布尔结果的请求及其它能力的成功请求计算。新版另一次与覆盖测试并行的运行记录到相同状态分布，成功 P95 / P99 为 8.23 / 8.28 秒。单次样本的公网耗时和尾延迟有波动。
+
+两轮短时限突发各有 11 笔 `503 / deadline_prediction` 和一笔完整成功，随后二维码请求分别在 7 和 6 ms 返回 200。
+
+| 新版阶段 | 执行 P95（ms） | 排队 P95（ms） |
+| --- | ---: | ---: |
+| 图片公网取源 | 1501 | 1 |
+| 12 MP HEIC 解码 | 991 | 0 |
+| 人脸检测 | 1343 | 55 |
+| 估龄 | 2843 | 0 |
+
+检测子阶段的排队指标记录检测器锁等待。解码与估龄共用检测任务已获准的 CPU 和内存预留。串行单脸、双脸、四脸样本的新版估龄执行 P50 为 618、1308、2443 ms，相应的检测任务总执行 P50 为 634、1335、2532 ms。基线相应的检测任务总执行 P50 为 697、1307、2589 ms。各档测量包含三次请求，当前数据支持按人脸数观察执行成本。调度器对单脸 JPEG 和 12 MP HEIC 的初始估算分别为 321 和 2400 ms，启动后的单独执行样本用于更新估算。大片初始估算接近本轮大 HEIC 的 2360 ms 执行 P50。单脸耗时高于启动初值，候选数也要在扫描后才能获取，极短业务时限和不同人员分布仍需独立评估。
 
 ```bash
-docker build -t sonakit:shared-scheduler-final .
-docker run --rm --cpus 4 --memory 2g \
-  --mount type=bind,src="$(pwd)/scripts/test_age_docker.py",dst=/test_age_docker.py,readonly \
-  --mount type=bind,src="$(pwd)/scripts/test_resource_scheduler_docker.py",dst=/test_resource_scheduler_docker.py,readonly \
-  --mount type=bind,src="$(pwd)/tests/fixtures/age/astronaut.png",dst=/astronaut.png,readonly \
-  sonakit:shared-scheduler-final python /test_resource_scheduler_docker.py
+run_load_test() {
+  docker run --rm --cpus 4 --memory 2g \
+    --mount type=bind,src="$(pwd)/scripts/test_age_docker.py",dst=/test_age_docker.py,readonly \
+    --mount type=bind,src="$(pwd)/scripts/test_resource_scheduler_docker.py",dst=/test_resource_scheduler_docker.py,readonly \
+    --mount type=bind,src="$(pwd)/tests/fixtures/age/astronaut.png",dst=/astronaut.png,readonly \
+    "$1" python /test_resource_scheduler_docker.py --detection-path "$2" \
+    --rounds 7 --concurrency 6 --serial-rounds 3 --burst-concurrency 12 --burst-budget 0.65
+}
+baseline_path=$(git show 7af0e08:scripts/test_age_docker.py | sed -n 's/^ENDPOINT = "\(.*\)"$/\1/p')
+run_load_test sonakit:minor-screening-rename "$baseline_path"
+run_load_test sonakit:minor-detection-final /api/v1/image/minors/detect
 ```

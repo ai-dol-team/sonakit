@@ -55,9 +55,18 @@ def validate_photos(base: str, image: Image.Image, photos: Path) -> None:
     }.items():
         payload = (photos / name).read_bytes()
         display_size = size
-        result = validate_success(post(base, payload), display_size)
-        assert result["analysis_complete"], (name, result)
-        print(json.dumps({"photo": name, "size": display_size, "status": 200}), flush=True)
+        reply = post(base, payload)
+        if reply[0] == 200:
+            result = validate_success(reply, display_size)
+            assert result["analysis_complete"], (name, result)
+        else:
+            # Some format fixtures contain no assessable human face.
+            code = reply[1].get("code")
+            assert code in {"minor_detection_no_face", "minor_detection_face_quality"}, reply
+            failure = expect_error(reply, 422, code)
+            result = failure["diagnostics"]
+            assert (result["width"], result["height"]) == display_size
+        print(json.dumps({"photo": name, "size": display_size, "status": reply[0]}), flush=True)
 
     for name, code, error in (
         ("live.mov", 415, "unsupported_image_format"),
@@ -129,15 +138,23 @@ def benchmark(base: str, small: bytes, large: bytes) -> None:
                     "format": kind,
                     "status": status,
                     "ms": round((time.monotonic() - start) * 1000),
-                    "complete": body.get("analysis_complete"),
+                    "complete": body.get(
+                        "analysis_complete", body.get("diagnostics", {}).get("analysis_complete")
+                    ),
                     "code": body.get("code"),
                 }
 
             with ThreadPoolExecutor(max_workers=8) as pool:
                 results.extend(pool.map(request, range(8)))
-        assert all(row["status"] in {200, 503} for row in results), results
-        for kind in ("JPEG", "HEIC"):
-            assert any(row["format"] == kind and row["status"] == 200 for row in results), results
+        for row in results:
+            assert row["status"] in {200, 503} or row["code"] in {
+                "minor_detection_no_face",
+                "minor_detection_face_quality",
+            }, row
+        assert any(row["format"] == "JPEG" and row["status"] == 200 for row in results), results
+        assert any(row["format"] == "HEIC" and row["status"] in {200, 422} for row in results), (
+            results
+        )
         times = sorted(row["ms"] for row in results)
         print(
             json.dumps(

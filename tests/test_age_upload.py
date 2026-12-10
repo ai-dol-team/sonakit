@@ -6,12 +6,12 @@ import anyio
 import pytest
 from starlette.requests import Request
 
-from sonakit.capabilities.image_minor_screening.upload import (
-    MULTIPART_OVERHEAD_BYTES,
+from sonakit.capabilities.image_minor_detection.upload import (
     PART_HEADER_BYTES,
     read_image_upload,
 )
 from sonakit.core.errors import CapabilityError
+from sonakit.core.request_body import MULTIPART_OVERHEAD_BYTES
 
 BOUNDARY = b"Sonakit-test-boundary"
 FILE_HEADER = b'Content-Disposition: form-data; name="file"; filename="image.png"'

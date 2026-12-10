@@ -2,35 +2,34 @@
 
 from __future__ import annotations
 
+from contextlib import AsyncExitStack
 from time import monotonic
 
 from anyio import fail_after
-from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from sonakit.core.config import get_settings
-from sonakit.core.errors import CapabilityError, ImageTooLargeError
+from sonakit.core.errors import CapabilityError, ImageTooLargeError, capability_error_response
+from sonakit.core.request_body import (
+    IMAGE_SOURCE_JSON_OVERHEAD_BYTES,
+    MULTIPART_OVERHEAD_BYTES,
+    base64_data_limit,
+    declared_body_length,
+)
 from sonakit.core.resources import IO_IDLE_SECONDS, get_scheduler
 
-MINOR_SCREENING_PATH = "/api/v1/image/minor/screen"
+MINOR_DETECTION_PATH = "/api/v1/image/minors/detect"
 
 
 class ResourceMiddleware:
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, paths: frozenset[str]) -> None:
         self.app = app
+        self.paths = paths
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "")
-        if (
-            scope["type"] != "http"
-            or scope["method"] != "POST"
-            or not (
-                path.startswith(("/api/v1/image/", "/api/v1/qrcode/"))
-                or path == "/api/v1/video/thumbnail"
-            )
-        ):
+        if scope["type"] != "http" or scope["method"] != "POST" or path not in self.paths:
             await self.app(scope, receive, send)
             return
 
@@ -47,88 +46,85 @@ class ResourceMiddleware:
         request = Request(scope)
         media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         limit = self._body_limit(path, media_type, settings.max_upload_bytes)
-        try:
-            length = self._declared_length(request, limit)
-            reserved = length if length is not None else limit
-            # ASGI chunks plus the assembled body can coexist briefly.
-            spool = (
-                reserved
-                if media_type == "multipart/form-data" and path != MINOR_SCREENING_PATH
-                else 0
-            )
-            async with get_scheduler().stage(
-                "upload",
-                connections=1,
-                fds=1 + int(bool(spool)),
-                memory=2 * reserved,
-                disk=spool,
-                deadline=deadline,
-            ) as lease:
-                state["resource_input_lease"] = lease
-                received = 0
-                finished = False
+        async with AsyncExitStack() as stack:
+            try:
+                length = declared_body_length(request.headers.getlist("content-length"), limit)
+                reserved = length if length is not None else limit
+                # ASGI chunks plus the assembled body can coexist briefly.
+                spool = (
+                    reserved
+                    if media_type == "multipart/form-data" and path != MINOR_DETECTION_PATH
+                    else 0
+                )
+                lease = await stack.enter_async_context(
+                    get_scheduler().stage(
+                        "upload",
+                        connections=1,
+                        fds=1 + int(bool(spool)),
+                        memory=2 * reserved,
+                        disk=spool,
+                        deadline=deadline,
+                    )
+                )
+            except CapabilityError as exc:
+                response = capability_error_response(
+                    exc, getattr(request.state, "request_id", None)
+                )
+                await response(scope, receive, send)
+                return
 
-                async def bounded_receive() -> Message:
-                    nonlocal received, finished
+            state["resource_input_lease"] = lease
+            received = 0
+            finished = False
+
+            async def bounded_receive() -> Message:
+                nonlocal received, finished
+                if finished:
+                    return await receive()
+                try:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    with fail_after(min(IO_IDLE_SECONDS, remaining)):
+                        message = await receive()
+                except TimeoutError:
+                    raise CapabilityError(
+                        "upload_timeout", "The upload deadline expired.", 408
+                    ) from None
+                if message["type"] == "http.request":
+                    received += len(message.get("body", b""))
+                    if received > limit:
+                        raise ImageTooLargeError("The request exceeds the body size limit.")
+                    finished = not message.get("more_body", False)
+                    if length is not None and (
+                        received > length or (finished and received != length)
+                    ):
+                        raise CapabilityError(
+                            "invalid_upload", "The request length does not match Content-Length."
+                        )
                     if finished:
-                        return await receive()
-                    try:
-                        with fail_after(max(0, min(IO_IDLE_SECONDS, deadline - monotonic()))):
-                            message = await receive()
-                    except TimeoutError:
-                        raise HTTPException(408, "The upload deadline expired.") from None
-                    if message["type"] == "http.request":
-                        received += len(message.get("body", b""))
-                        if received > limit or (length is not None and received > length):
-                            raise HTTPException(413, "The request exceeds the body size limit.")
-                        finished = not message.get("more_body", False)
-                        if finished:
-                            lease.finish_stage()
-                            lease.reduce(connections=0, fds=int(bool(spool)), memory=2 * received)
-                            # Account for overlap with the final payload.
-                            lease.account_buffer(received)
-                    return message
+                        lease.finish_stage()
+                        lease.reduce(connections=0, fds=int(bool(spool)), memory=2 * received)
+                        # Account for overlap with the final payload.
+                        lease.account_buffer(received)
+                return message
 
+            try:
                 await self.app(scope, bounded_receive, send)
-        except CapabilityError as exc:
-            response = JSONResponse(
-                status_code=exc.status_code,
-                content={
-                    "code": exc.code,
-                    "detail": exc.detail,
-                    "request_id": getattr(request.state, "request_id", None),
-                    **({"reason": exc.reason} if exc.reason else {}),
-                },
-                headers={"Retry-After": str(exc.retry_after)}
-                if exc.retry_after is not None
-                else None,
-            )
-            await response(scope, receive, send)
-        finally:
-            for lease in state["resource_response_leases"]:
-                lease.release()
+            finally:
+                for response_lease in state["resource_response_leases"]:
+                    response_lease.release()
 
     @staticmethod
     def _body_limit(path: str, media_type: str, maximum: int) -> int:
-        if path == MINOR_SCREENING_PATH:
+        if path == MINOR_DETECTION_PATH:
             if media_type == "application/json":
-                return 4 * ((maximum + 2) // 3) + 4096
-            return maximum + (64 * 1024 if media_type == "multipart/form-data" else 0)
+                return base64_data_limit(maximum) + IMAGE_SOURCE_JSON_OVERHEAD_BYTES
+            return maximum + (
+                MULTIPART_OVERHEAD_BYTES if media_type == "multipart/form-data" else 0
+            )
         if path == "/api/v1/video/thumbnail":
             return 8192
         if path == "/api/v1/qrcode/generate":
             return 32 * 1024
-        return maximum + 64 * 1024
-
-    @staticmethod
-    def _declared_length(request: Request, limit: int) -> int | None:
-        values = request.headers.getlist("content-length")
-        if not values:
-            return None
-        if len(values) != 1 or not values[0].isascii() or not values[0].isdecimal():
-            raise CapabilityError("invalid_upload", "Invalid Content-Length.", 400)
-        value = values[0].lstrip("0") or "0"
-        maximum = str(limit)
-        if len(value) > len(maximum) or (len(value) == len(maximum) and value > maximum):
-            raise ImageTooLargeError("The request exceeds the body size limit.")
-        return int(value)
+        return maximum + MULTIPART_OVERHEAD_BYTES

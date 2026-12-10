@@ -1,8 +1,16 @@
 from fastapi import APIRouter
+from fastapi.routing import APIRoute
 
 from sonakit.capabilities import CAPABILITY_MODULES
 
 api_router = APIRouter(prefix="/api/v1")
+
+MEDIA_POST_PATHS = frozenset(
+    f"{api_router.prefix}{capability.prefix}{route.path}"
+    for capability in CAPABILITY_MODULES
+    for route in capability.router.routes
+    if isinstance(route, APIRoute) and "POST" in route.methods
+)
 
 for capability in CAPABILITY_MODULES:
     api_router.include_router(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import AsyncIterator
 
 from fastapi import Request
 from python_multipart import MultipartParser
@@ -11,8 +12,8 @@ from python_multipart.multipart import parse_options_header
 from starlette.requests import ClientDisconnect
 
 from sonakit.core.errors import CapabilityError, ImageTooLargeError
+from sonakit.core.request_body import MULTIPART_OVERHEAD_BYTES, declared_body_length
 
-MULTIPART_OVERHEAD_BYTES = 64 * 1024
 PART_HEADER_BYTES = 8 * 1024
 _BOUNDARY = re.compile(rb"[0-9A-Za-z'()+_,./:=? -]{1,70}")
 _HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
@@ -98,32 +99,25 @@ def request_media_type(request: Request) -> tuple[bytes, dict[bytes, bytes]]:
     return media_type.lower(), options
 
 
-def content_length(request: Request, maximum_body: int) -> int | None:
-    lengths = request.headers.getlist("content-length")
-    if lengths:
-        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
-            raise _invalid("The Content-Length header is invalid.")
-        # Compare decimal strings first to avoid huge attacker-controlled integers.
-        normalized = lengths[0].lstrip("0") or "0"
-        limit = str(maximum_body)
-        if len(normalized) > len(limit) or (len(normalized) == len(limit) and normalized > limit):
-            raise ImageTooLargeError("The request exceeds the body size limit.")
-        return int(normalized)
-    return None
+async def _body_chunks(request: Request, maximum: int) -> AsyncIterator[bytes]:
+    expected = declared_body_length(request.headers.getlist("content-length"), maximum)
+    received = 0
+    try:
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > maximum:
+                raise ImageTooLargeError("The request exceeds the body size limit.")
+            yield chunk
+    except ClientDisconnect:
+        raise _invalid("The request body is incomplete.") from None
+    if expected is not None and received != expected:
+        raise _invalid("The request length does not match Content-Length.")
 
 
 async def read_bounded_body(request: Request, maximum: int) -> bytes:
-    expected = content_length(request, maximum)
     body = bytearray()
-    try:
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > maximum:
-                raise ImageTooLargeError("The request exceeds the body size limit.")
-            body.extend(chunk)
-    except ClientDisconnect:
-        raise _invalid("The request body is incomplete.") from None
-    if expected is not None and len(body) != expected:
-        raise _invalid("The request length does not match Content-Length.")
+    async for chunk in _body_chunks(request, maximum):
+        body.extend(chunk)
     return bytes(body)
 
 
@@ -138,9 +132,6 @@ async def read_image_upload(
         boundary = options.get(b"boundary", b"")
     if not _BOUNDARY.fullmatch(boundary) or boundary.endswith(b" "):
         raise _invalid("The multipart boundary is missing or invalid.")
-
-    maximum_body = max_upload_bytes + MULTIPART_OVERHEAD_BYTES
-    expected_length = content_length(request, maximum_body)
 
     part = _ImagePart(max_upload_bytes)
     parser = MultipartParser(
@@ -158,14 +149,10 @@ async def read_image_upload(
         max_header_size=PART_HEADER_BYTES + 1,
         max_header_count=PART_HEADER_BYTES,
     )
-    total = 0
     prefix = b"--" + boundary
     prefix_seen = 0
     try:
-        async for chunk in request.stream():
-            total += len(chunk)
-            if total > maximum_body:
-                raise ImageTooLargeError("The multipart request exceeds the body size limit.")
+        async for chunk in _body_chunks(request, max_upload_bytes + MULTIPART_OVERHEAD_BYTES):
             # Only the first boundary and at most 8 KiB of headers use bytewise
             # feeding. It counts whitespace omitted by header callbacks without
             # reading parser internals. File bytes are processed in large chunks.
@@ -184,11 +171,9 @@ async def read_image_upload(
             if offset < len(chunk):
                 parser.write(chunk[offset:])
         parser.finalize()
-    except (MultipartParseError, ClientDisconnect, ValueError):
+    except (MultipartParseError, ValueError):
         raise _invalid("The multipart request is malformed or incomplete.") from None
 
-    if expected_length is not None and total != expected_length:
-        raise _invalid("The multipart request length does not match Content-Length.")
     # MultipartParser.finalize() does not validate completion; require the end callback.
     if not part.ended:
         raise _invalid("The multipart request is missing its closing boundary.")

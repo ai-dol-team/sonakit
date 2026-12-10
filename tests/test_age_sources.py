@@ -4,18 +4,35 @@ from io import BytesIO
 from uuid import uuid4
 
 import anyio
+import httpx
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from sonakit.app import app
-from sonakit.capabilities.image_minor_screening import service
-from sonakit.capabilities.image_minor_screening.provider import FaceScan
-from sonakit.capabilities.image_minor_screening.remote import PublicResolver, validate_url
-from sonakit.capabilities.image_minor_screening.sources import decode_source
+from sonakit.capabilities.image_minor_detection import service
+from sonakit.capabilities.image_minor_detection.models import MinorDetectionReason
+from sonakit.capabilities.image_minor_detection.provider import FaceCandidate, FaceScan
+from sonakit.capabilities.image_minor_detection.remote import PublicResolver, validate_url
+from sonakit.capabilities.image_minor_detection.sources import decode_source
+from sonakit.core import resource_middleware
+from sonakit.core.config import get_settings
 from sonakit.core.errors import CapabilityError
+from sonakit.core.resources import busy_error
 
-ENDPOINT = "/api/v1/image/minor/screen"
+ENDPOINT = "/api/v1/image/minors/detect"
+
+
+def assert_error(response, status, code):
+    assert response.status_code == status
+    error = response.json()
+    assert error["code"] == code
+    assert isinstance(error["detail"], str) and error["detail"]
+    assert error["request_id"] == response.headers["X-Request-ID"]
+    assert error["request_id"] == response.request.headers["X-Request-ID"]
+    assert "has_suspected_minor" not in error
+    return error
 
 
 @pytest.fixture
@@ -26,13 +43,21 @@ def photo():
 
 
 @pytest.fixture
-def client(monkeypatch):
+def adult_backend(monkeypatch):
     class Backend:
         def scan(self, rgb, **kwargs):
             assert rgb.shape == (48, 31, 3)
-            return FaceScan([], [])
+            return FaceScan([FaceCandidate((0, 0, 31, 48), 0.95, np.zeros((5, 2)))], [])
+
+        def estimate(self, rgb, face):
+            return 34.0
 
     monkeypatch.setattr(service, "_get_provider", Backend)
+    monkeypatch.setattr(service, "quality_reasons", lambda *_: [])
+
+
+@pytest.fixture
+def client(adult_backend):
     as_client = TestClient(app, headers={"X-Request-ID": str(uuid4())})
     try:
         yield as_client
@@ -41,7 +66,7 @@ def client(monkeypatch):
 
 
 def test_normal_entrypoint_accepts_all_four_sources(client, photo, monkeypatch):
-    router = importlib.import_module("sonakit.capabilities.image_minor_screening.router")
+    router = importlib.import_module("sonakit.capabilities.image_minor_detection.router")
 
     async def fetch(url, maximum, timeout):
         assert url.raw_host in {"example.org", "www.python.org"}
@@ -60,6 +85,7 @@ def test_normal_entrypoint_accepts_all_four_sources(client, photo, monkeypatch):
     responses = [client.post(ENDPOINT, **request) for request in sources]
     assert all(response.status_code == 200 for response in responses)
     assert all(response.json() == responses[0].json() for response in responses)
+    assert responses[0].json()["has_suspected_minor"] is False
     spec = client.get("/openapi.json").json()["paths"][ENDPOINT]["post"]
     assert set(spec["requestBody"]["content"]) >= {
         "image/heic",
@@ -68,7 +94,121 @@ def test_normal_entrypoint_accepts_all_four_sources(client, photo, monkeypatch):
         "application/octet-stream",
         "multipart/form-data",
     }
-    assert set(spec["responses"]) >= {"400", "413", "415", "502", "503", "504"}
+    assert set(spec["responses"]) >= {"400", "408", "413", "415", "502", "503", "504"}
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "media_type", "chunks"),
+    [
+        (ENDPOINT, "application/octet-stream", [b"x" * 100, b"x"]),
+        (ENDPOINT, "application/json", [b" " * 4232, b" "]),
+        (
+            "/api/v1/image/compress",
+            "multipart/form-data; boundary=test",
+            [
+                b'--test\r\nContent-Disposition: form-data; name="file"; filename="x.png"\r\n\r\n',
+                b"x" * 65_636,
+            ],
+        ),
+    ],
+)
+def test_declared_and_streamed_limits_share_error_contract(
+    monkeypatch, endpoint, media_type, chunks
+):
+    monkeypatch.setattr(get_settings(), "max_upload_bytes", 100)
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://test",
+            headers={"X-Request-ID": str(uuid4()), "Content-Type": media_type},
+        ) as client:
+
+            async def body():
+                for chunk in chunks:
+                    yield chunk
+
+            async def unread():
+                pytest.fail("Content-Length above the limit must be rejected before reading")
+                yield b""
+
+            declared = await client.post(
+                endpoint,
+                content=unread(),
+                headers={"Content-Length": str(sum(len(chunk) for chunk in chunks))},
+            )
+            streamed = await client.post(endpoint, content=body())
+            assert "content-length" not in streamed.request.headers
+            assert assert_error(declared, 413, "image_too_large") == assert_error(
+                streamed, 413, "image_too_large"
+            )
+
+    anyio.run(exercise)
+
+
+@pytest.mark.parametrize(("idle", "deadline"), [(0.04, 3.0), (3.0, 0.04)])
+def test_upload_idle_and_deadline_return_structured_408(monkeypatch, idle, deadline):
+    monkeypatch.setattr(resource_middleware, "IO_IDLE_SECONDS", idle)
+    monkeypatch.setattr(get_settings(), "image_request_timeout_seconds", deadline)
+
+    async def exercise():
+        async def slow_body():
+            yield b"first chunk"
+            await anyio.sleep_forever()
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://test",
+            headers={"X-Request-ID": str(uuid4()), "Content-Type": "application/octet-stream"},
+        ) as client:
+            assert_error(await client.post(ENDPOINT, content=slow_body()), 408, "upload_timeout")
+
+    anyio.run(exercise)
+
+
+@pytest.mark.parametrize("setting", ["max_image_pixels", "max_image_dimension"])
+def test_image_probe_limit_uses_structured_413(client, photo, monkeypatch, setting):
+    monkeypatch.setattr(get_settings(), setting, 40)
+    response = client.post(ENDPOINT, content=photo, headers={"Content-Type": "image/png"})
+    assert_error(response, 413, "image_too_large")
+
+
+def test_unsupported_image_content_returns_structured_415(client):
+    output = BytesIO()
+    Image.new("RGB", (31, 48), "red").save(output, format="GIF")
+    response = client.post(
+        ENDPOINT, content=output.getvalue(), headers={"Content-Type": "image/png"}
+    )
+    assert_error(response, 415, "unsupported_image_format")
+
+
+def test_base64_decoded_file_limit_returns_structured_413(client, monkeypatch):
+    monkeypatch.setattr(get_settings(), "max_upload_bytes", 1)
+    response = client.post(ENDPOINT, json={"source": {"type": "base64", "data": "AAAA"}})
+    assert_error(response, 413, "image_too_large")
+
+
+def test_admission_rejection_returns_reason_and_retry_header(client, photo, monkeypatch):
+    def reject():
+        raise busy_error("queue_full")
+
+    monkeypatch.setattr(resource_middleware, "get_scheduler", reject)
+    response = client.post(ENDPOINT, content=photo, headers={"Content-Type": "image/png"})
+    assert assert_error(response, 503, "resource_busy")["reason"] == "queue_full"
+    assert response.headers["Retry-After"] == "1"
+
+
+def test_processing_deadline_returns_error_with_incomplete_diagnostics(client, photo, monkeypatch):
+    class IncompleteBackend:
+        def scan(self, rgb, **kwargs):
+            return FaceScan([], [MinorDetectionReason.TIME_LIMIT])
+
+    monkeypatch.setattr(service, "_get_provider", IncompleteBackend)
+    response = client.post(ENDPOINT, content=photo, headers={"Content-Type": "image/png"})
+    error = assert_error(response, 504, "minor_detection_timeout")
+    diagnostics = error["diagnostics"]
+    assert diagnostics["analysis_complete"] is False
+    assert "processing_budget_exceeded" in diagnostics["reasons"]
 
 
 def test_invalid_source_does_not_echo_sensitive_payload(client):
@@ -151,22 +291,22 @@ def test_resolver_checks_the_actual_address_records(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("status", "headers", "length", "chunks", "expected"),
+    ("status", "headers", "oversize", "expected", "code"),
     [
-        (200, {}, None, [b"ab", b"cd"], 200),
-        (302, {"Location": "https://example.org/a"}, None, [], 502),
-        (200, {"Content-Encoding": "gzip"}, None, [], 502),
-        (200, {}, 5, [], 413),
-        (200, {}, None, [b"abcd", b"e"], 413),
+        (200, {}, None, 200, None),
+        (302, {"Location": "https://example.org/a"}, None, 502, "image_url_fetch_failed"),
+        (200, {"Content-Encoding": "gzip"}, None, 502, "image_url_fetch_failed"),
+        (200, {}, "declared", 413, "image_too_large"),
+        (200, {}, "streamed", 413, "image_too_large"),
     ],
 )
 def test_remote_download_checks_response_and_stream(
-    monkeypatch, status, headers, length, chunks, expected
+    client, photo, monkeypatch, status, headers, oversize, expected, code
 ):
-    from sonakit.capabilities.image_minor_screening import remote
+    from sonakit.capabilities.image_minor_detection import remote
 
     class Response:
-        content_length = length
+        content_length = len(photo) + 1 if oversize == "declared" else None
 
         def __init__(self):
             self.status = status
@@ -180,8 +320,10 @@ def test_remote_download_checks_response_and_stream(
             return False
 
         async def iter_chunked(self, size):
-            for chunk in chunks:
-                yield chunk
+            yield photo[: len(photo) // 2]
+            yield photo[len(photo) // 2 :]
+            if oversize == "streamed":
+                yield b"x"
 
     class Session:
         def __init__(self, **kwargs):
@@ -198,30 +340,21 @@ def test_remote_download_checks_response_and_stream(
             assert allow_redirects is False
             return Response()
 
-    async def exercise():
-        monkeypatch.setattr(remote.aiohttp, "ClientSession", Session)
-        url = validate_url("https://example.org/image.png")
-        if expected == 200:
-            assert await remote.fetch_image(url, 4, 0.1) == b"abcd"
-        else:
-            with pytest.raises(CapabilityError) as exc:
-                await remote.fetch_image(url, 4, 0.1)
-            assert exc.value.status_code == expected
+    monkeypatch.setattr(get_settings(), "max_upload_bytes", len(photo))
+    monkeypatch.setattr(remote.aiohttp, "ClientSession", Session)
+    response = client.post(
+        ENDPOINT, json={"source": {"type": "url", "url": "https://example.org/image.png"}}
+    )
+    if expected == 200:
+        assert response.status_code == 200
+        assert response.json()["has_suspected_minor"] is False
+    else:
+        assert_error(response, expected, code)
 
-    anyio.run(exercise)
 
-
-def test_download_capacity_timeout_and_recovery(monkeypatch, photo):
-    import httpx
-
-    router = importlib.import_module("sonakit.capabilities.image_minor_screening.router")
-    monkeypatch.setattr(service._settings, "image_request_timeout_seconds", 0.4)
-
-    class Backend:
-        def scan(self, rgb, **kwargs):
-            return FaceScan([], [])
-
-    monkeypatch.setattr(service, "_get_provider", Backend)
+def test_download_capacity_timeout_and_recovery(adult_backend, monkeypatch, photo):
+    router = importlib.import_module("sonakit.capabilities.image_minor_detection.router")
+    monkeypatch.setattr(service._settings, "image_request_timeout_seconds", 1.3)
 
     async def exercise():
         fetching = anyio.Event()
@@ -249,8 +382,7 @@ def test_download_capacity_timeout_and_recovery(monkeypatch, photo):
 
             async def slow():
                 response = await send("hold")
-                assert response.status_code == 504
-                assert response.json()["code"] == "image_url_timeout"
+                assert_error(response, 504, "image_url_timeout")
 
             tasks.start_soon(slow)
             with anyio.fail_after(1):

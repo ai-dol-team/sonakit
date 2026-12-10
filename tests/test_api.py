@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from sonakit.app import app
-from sonakit.capabilities.image_minor_screening import service as age_service
+from sonakit.capabilities.image_minor_detection import service as age_service
 from sonakit.capabilities.image_nudity import service as nudity_service
 from sonakit.capabilities.video_thumbnail import service as video_thumbnail_service
 from sonakit.core.config import get_settings
@@ -51,7 +51,7 @@ def test_platform_health_and_capability_registry(client: TestClient) -> None:
         "image_compression",
         "image_conversion",
         "image_nudity",
-        "image_minor_screening",
+        "image_minor_detection",
         "qr_code",
         "video_thumbnail",
     }
@@ -65,6 +65,7 @@ def test_capability_requires_request_id(client: TestClient) -> None:
     )
     assert response.status_code == 400
     assert response.json()["code"] == "invalid_request_id"
+    assert response.json()["request_id"] == response.headers["X-Request-ID"]
 
 
 def test_watermark_accepts_different_text_for_each_request(client: TestClient) -> None:
@@ -163,7 +164,7 @@ def test_openapi_contains_all_public_endpoints(client: TestClient) -> None:
         "/api/v1/image/convert",
         "/api/v1/image/nudity/detect",
         "/api/v1/image/nudity/censor",
-        "/api/v1/image/minor/screen",
+        "/api/v1/image/minors/detect",
         "/api/v1/qrcode/generate",
         "/api/v1/qrcode/recognize",
         "/api/v1/video/thumbnail",
@@ -183,14 +184,34 @@ def test_openapi_contains_all_public_endpoints(client: TestClient) -> None:
     assert properties["tile_height"]["default"] == 81
 
 
-def test_minor_screening_has_one_public_route(client: TestClient) -> None:
-    paths = client.get("/openapi.json").json()["paths"]
-    operation = paths["/api/v1/image/minor/screen"]["post"]
-    assert operation["operationId"] == "screen_image_for_minors"
-    assert operation["tags"] == ["Image Minor Screening"]
+def test_minor_detection_has_one_public_route(client: TestClient) -> None:
+    spec = client.get("/openapi.json").json()
+    paths = spec["paths"]
+    operation = paths["/api/v1/image/minors/detect"]["post"]
+    assert operation["operationId"] == "detect_suspected_minors_in_image"
+    assert operation["tags"] == ["Image Minor Detection"]
+    assert operation["summary"] == "Detect suspected minors in an image"
+    raw_body = operation["requestBody"]["content"]["application/octet-stream"]
+    assert raw_body["schema"] == {"type": "string", "format": "binary"}
     response = operation["responses"]["200"]["content"]["application/json"]["schema"]
-    assert response["$ref"] == "#/components/schemas/MinorScreeningResponse"
-    assert client.post("/api/v1/image/age/detect").status_code == 404
+    assert response["$ref"] == "#/components/schemas/MinorDetectionResponse"
+    schemas = spec["components"]["schemas"]
+    assert {"AgeDetectionResponse", "MinorScreeningResponse"}.isdisjoint(schemas)
+    model = schemas["MinorDetectionResponse"]
+    assert "has_suspected_minor" in model["required"]
+    assert model["properties"]["has_suspected_minor"]["type"] == "boolean"
+    assert {"minor_suspected", "status"}.isdisjoint(model["properties"])
+    for legacy_path in ("/api/v1/image/age/detect", "/api/v1/image/minor/screen"):
+        assert legacy_path not in paths
+        legacy = client.post(
+            legacy_path, headers={"Content-Length": "999999999"}, follow_redirects=False
+        )
+        assert legacy.status_code == 404
+        assert legacy.json() == {
+            "code": "http_error",
+            "detail": "Not Found",
+            "request_id": legacy.headers["X-Request-ID"],
+        }
 
 
 def test_nudity_endpoints_require_request_id(client: TestClient) -> None:

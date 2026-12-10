@@ -24,8 +24,7 @@ from uuid import uuid4
 from PIL import Image, ImageFilter
 
 REQUEST_ID = "4bf92f35-77b3-4daa-b3ce-929d0e0e4736"
-ENDPOINT = "/api/v1/image/minor/screen"
-STATUSES = {"minor_suspected", "no_minor_detected", "unknown"}
+ENDPOINT = "/api/v1/image/minors/detect"
 
 
 def encode(image: Image.Image, image_format: str = "PNG", **kwargs) -> bytes:
@@ -67,7 +66,7 @@ def post(
 
 
 @contextlib.contextmanager
-def server(**overrides):
+def server(*, log=None, **overrides):
     with socket.socket() as port_socket:
         port_socket.bind(("127.0.0.1", 0))
         port = port_socket.getsockname()[1]
@@ -98,6 +97,8 @@ def server(**overrides):
             "error",
         ],
         env=environment,
+        stdout=log,
+        stderr=log,
     )
     try:
         deadline = time.monotonic() + 60
@@ -126,7 +127,7 @@ def validate_success(reply, dimensions, *, expected_faces=None):
     code, data, headers = reply
     assert code == 200, (code, data)
     assert headers["X-Request-ID"] == REQUEST_ID
-    assert data["status"] in STATUSES
+    assert isinstance(data["has_suspected_minor"], bool) and "status" not in data
     assert (data["width"], data["height"]) == dimensions
     assert data["age_threshold"] == 18
     assert data["coverage"] == "detected_faces_only"
@@ -143,8 +144,7 @@ def validate_success(reply, dimensions, *, expected_faces=None):
         assert width > 0 and height > 0
         assert x + width <= data["width"] and y + height <= data["height"]
         assert 0 <= face["detection_score"] <= 1
-        assert face["status"] in STATUSES
-        assert set(face) == {"box", "detection_score", "status", "reasons", "estimated_age"}
+        assert set(face) == {"box", "detection_score", "reasons", "estimated_age"}
         assert face["estimated_age"] is None or 0 <= face["estimated_age"] <= 122
     return data
 
@@ -152,10 +152,11 @@ def validate_success(reply, dimensions, *, expected_faces=None):
 def expect_error(reply, code, error):
     actual, body, headers = reply
     assert actual == code, (actual, body)
-    assert body["code"] == error, body
+    assert body["code"] == error and "has_suspected_minor" not in body, body
     if error != "invalid_request_id":
         assert body["request_id"] == REQUEST_ID
         assert headers["X-Request-ID"] == REQUEST_ID
+    return body
 
 
 def run(fixture: Path):
@@ -181,19 +182,20 @@ def run(fixture: Path):
                 assert all(face["estimated_age"] is not None for face in data["faces"]), data
                 passed(f"real_{name}_{image_format.lower()}")
         blank = Image.new("RGB", (320, 240), "gray")
-        data = validate_success(post(base, encode(blank)), blank.size, expected_faces=0)
-        assert data["status"] == "unknown" and "no_face_detected" in data["reasons"]
-        passed("no_face_unknown")
+        failed = expect_error(post(base, encode(blank)), 422, "minor_detection_no_face")
+        assert "no_face_detected" in failed["diagnostics"]["reasons"]
+        passed("no_face_unprocessable")
         for name, altered, reason in (
             ("blur", photo.filter(ImageFilter.GaussianBlur(5)), "face_blurred"),
             ("small", photo.resize((160, 160)), "face_too_small"),
             ("pose_geometry", photo.rotate(60, expand=True), "pose_or_landmarks_unreliable"),
         ):
-            data = validate_success(post(base, encode(altered)), altered.size, expected_faces=1)
-            assert data["status"] == "unknown"
+            failed = expect_error(post(base, encode(altered)), 422, "minor_detection_face_quality")
+            data = failed["diagnostics"]
+            assert data["face_count"] == 1
             assert reason in data["faces"][0]["reasons"], data
             assert data["faces"][0]["estimated_age"] is None
-            passed(f"quality_{name}_unknown")
+            passed(f"quality_{name}_unprocessable")
         # The stored raster is rotated; EXIF 6 restores the original visual orientation.
         exif = Image.Exif()
         exif[274] = 6
@@ -238,9 +240,9 @@ def run(fixture: Path):
 
     with server(SONAKIT_IMAGE_REQUEST_TIMEOUT_SECONDS="0.2") as base:
         reply = post(base, encode(group))
-        if reply[0] == 200:
-            assert not reply[1]["analysis_complete"], reply
-            assert "processing_budget_exceeded" in reply[1]["reasons"]
+        if reply[0] == 504:
+            expect_error(reply, 504, "minor_detection_timeout")
+            assert not reply[1]["diagnostics"]["analysis_complete"], reply
         else:
             expect_error(reply, 503, "resource_busy")
         passed("short_deadline_never_reports_complete_analysis")
@@ -255,7 +257,7 @@ def run(fixture: Path):
         [
             sys.executable,
             "-c",
-            "from sonakit.capabilities.image_minor_screening.service "
+            "from sonakit.capabilities.image_minor_detection.service "
             "import validate_runtime; validate_runtime()",
         ],
         env=environment,

@@ -254,10 +254,10 @@ docker run --rm -p 62793:62793 \
 
 上游仓库的 [`LICENSE`](https://github.com/notAI-tech/NudeNet/blob/v3/LICENSE) 和 `LICENSE.md` 为 AGPL-3.0 文本，但 [`setup.py`](https://github.com/notAI-tech/NudeNet/blob/v3/setup.py) 标注 MIT。对外提供服务或分发镜像前，需要确认上游代码与模型权重的适用许可；不能仅根据包元数据认定其为 MIT。
 
-## 图片未成年人筛查
+## 图片疑似未成年人检测
 
-`POST /api/v1/image/minor/screen` 接收一张照片，并返回对检出人脸的未成年人筛查结果。
-能力发现标识为 `image_minor_screening`，OpenAPI 操作为 `screen_image_for_minors`。
+`POST /api/v1/image/minors/detect` 接收一张照片，并返回对检出人脸的未成年人筛查结果。
+能力发现标识为 `image_minor_detection`，OpenAPI 操作为 `detect_suspected_minors_in_image`。
 固定使用 **YuNet + 官方 MiVOLO v2**，在本机进行 CPU FP32 人脸推理。
 按文件实际内容识别 **JPEG、PNG、静态 WebP、静态 HEIC/HEIF**，可直接上传手机相册原图。
 HEIC/HEIF 支持本镜像的 libheif/HEVC 解码器能打开的单张主图。其它图片接口的输入和输出格式见各自契约。
@@ -277,7 +277,7 @@ URL 可指向任意符合网络边界的公网域名或公网 IP。下载使用�
 部署可通过出站网络策略进一步隔离内部路由。日志省略完整 URL、签名参数和图片字节。
 
 ```bash
-curl --fail-with-body -X POST http://localhost:62793/api/v1/image/minor/screen \
+curl --fail-with-body -X POST http://localhost:62793/api/v1/image/minors/detect \
   -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
   -F 'file=@source.HEIC'
 ```
@@ -302,7 +302,7 @@ sRGB，PQ/HLG 主图使用固定 SDR 参考白与高光压缩。带 Apple HDR �
 {
   "width": 640,
   "height": 480,
-  "status": "unknown",
+  "has_suspected_minor": false,
   "age_threshold": 18,
   "face_count": 1,
   "analysis_complete": true,
@@ -313,39 +313,35 @@ sRGB，PQ/HLG 主图使用固定 SDR 参考白与高光压缩。带 Apple HDR �
     {
       "box": [120, 80, 100, 130],
       "detection_score": 0.94,
-      "status": "unknown",
-      "reasons": ["age_uncertain"],
+      "reasons": [],
       "estimated_age": 19.6
     }
   ],
   "model_version": "yunet-2023mar+mivolo-v2-e8bdd8a-face-only-fp32",
-  "policy_version": "mivolo-v2-face-only-heuristic-v1-minor16-adult25-quality64",
+  "policy_version": "mivolo-v2-face-only-heuristic-v2-minor18-quality64",
   "policy_calibrated": false
 }
 ```
 
 ### 结果与决策边界
 
-| `status` | 含义 |
+| HTTP 200 的 `has_suspected_minor` | 含义 |
 |---|---|
-| `minor_suspected` | 至少一张合格人脸的估计年龄低于 16 |
-| `no_minor_detected` | 已检出人脸均满足成年策略，且预定分析步骤完成 |
-| `unknown` | 无人脸、年龄临界、质量不足，或存在已知分析缺口 |
+| `true` | 至少一张通过质量门控的人脸在时限内估龄低于 18.0。即使剩余工作不完整，仍保留已取得的疑似证据 |
+| `false` | 至少有一张已估龄人脸，计划中的扫描和所有检出人脸评估均完成，且所有估计年龄均达到 18.0 |
 
-任何一张合格人脸疑似未成年，整图优先返回 `minor_suspected`，即使还有未知人脸或分析不完整；
-否则有未知人脸或处理不完整即为 `unknown`。没有检测到人脸也是 `unknown`。
-`face_count` 是本次返回的人脸数，达到上限时不代表整图总人数。
-`analysis_complete` 仅说明预定步骤完成，不保证找到了所有人物。
+照片只有在取得足够证据时才返回布尔判定。无脸或无法评估全部人脸且无疑似证据时返回
+`422`，没有获得疑似证据的处理超时返回 `504`，已知覆盖或资源不足返回 `503`。
+错误体包含 `code`、`detail` 和 `request_id`，筛查阶段产生的错误可附带 `diagnostics`，
+调用方可据错误原因复核或重试。错误不进入自动放行流程。
 
-`box` 为方向修正后原图的 `[x,y,width,height]` 像素坐标。
-`detection_score` 只表示人脸检测分数。MiVOLO v2 输出单个回归年龄，
-`estimated_age` 不等于真实年龄，不提供年龄置信区间或已校准的未成年概率。
-质量不合格或未推理的人脸返回 `estimated_age=null`。
+`coverage=detected_faces_only` 限定结果涵盖检出的人脸。`face_count` 是本次返回的人脸数，
+`analysis_complete` 表示计划中的扫描与所有检出人脸评估是否完成。
+`box` 为方向校正后的原图 `[x,y,width,height]` 像素坐标。`detection_score` 是人脸检测分数，
+`estimated_age` 是 MiVOLO v2 的回归估计，未估龄的人脸显示 `null`。
 
-固定启发式策略：估计年龄 `<16` 标记疑似未成年，`16 <= age <25` 进入灰区，
-`age >=25` 满足成年规则。这些门槛未经业务年龄数据校准，不能据此承诺漏放率。
-响应明确标记 `policy_calibrated=false`；自动放行前应使用有可靠年龄标签的独立业务样本
-校准并验收完整链路。修改策略时必须更新 `policy_version` 和回归测试。
+响应标记 `policy_calibrated=false`。上线自动放行前需用带真实年龄标签的独立业务样本验收，
+尤其覆盖实际年龄在 18 岁两侧的人群。修改策略需更新 `policy_version` 和回归测试。
 
 ### 检测、质量与官方预处理
 
@@ -355,7 +351,7 @@ sRGB，PQ/HLG 主图使用固定 SDR 参考白与高光压缩。带 Apple HDR �
   先缩放各分块以保留全图空间覆盖，并标记 `detection_budget_exceeded`。
 - 质量门控：原图人脸短边至少 64px、双眼距离至少 20px、边界截断检查、
   眼鼻关键点几何一致性检查（姿态代理指标）、64px 归一化图上的拉普拉斯清晰度和曝光检查。
-  不合格人脸返回 `unknown`，跳过年龄推理。
+  质量门控未通过的人脸跳过估龄，并在诊断中记录原因。
 - 官方 v2 使用矩形人脸裁剪，**不做人脸关键点对齐**。将原图裁剪转换成 BGR 传给
   官方处理器，由其按比例缩放并黑色补边到 384×384，再执行 BGR→RGB、除以 255、
   ImageNet mean `[0.485,0.456,0.406]` / std `[0.229,0.224,0.225]` 归一化及 NCHW FP32。
@@ -369,7 +365,7 @@ sRGB，PQ/HLG 主图使用固定 SDR 参考白与高光压缩。带 Apple HDR �
 几何和清晰度等检查不能可靠识别全部口罩、遮挡、滤镜、屏摄或合成脸。
 关键点几何不是可靠的真实头姿估计，部分明显旋转仍可能未被识别；
 漏脸、背影、严重侧脸、小脸和分布外输入可能无法发现。
-`no_minor_detected` 不保证整图没有未成年人；年龄检测不验证身份。
+`has_suspected_minor=false` 的适用范围为照片中检出的全部人脸。
 
 ### 固定依赖、离线准备与部署
 
@@ -421,8 +417,8 @@ Docker 镜像设置 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1` 和禁用 HF t
 取源、排队、探测与处理。队列或当前资源不足时返回 `503 / resource_busy`，`reason`
 标识拒绝原因。临时过载附带 `Retry-After`。已开始的原生工作结束后释放额度。
 普通图片和二维码处理中，原生调用返回时已超过时限会得到 `504 / image_processing_timeout`。
-年龄分析已开始且用尽处理时间时，返回 `processing_budget_exceeded` 和
-`analysis_complete=false`。URL 取源超时返回 `504 / image_url_timeout`，重定向或
+入站空闲或读取超时返回 `408 / upload_timeout`。筛查超时保留已取得的疑似证据，否则
+返回 `504 / minor_detection_timeout`。URL 取源超时返回 `504 / image_url_timeout`，重定向或
 远端响应错误返回 `502 / image_url_fetch_failed`，下载字节超限返回 `413`。
 
 ### 许可与验证范围
@@ -431,13 +427,13 @@ Docker 镜像设置 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1` 和禁用 HF t
 实岁标签、身份隔离、质量门槛校准和独立验收见 [标注评测流程](docs/age-evaluation.md)。
 跨能力动态并发的实现和容器复测见 [共享资源调度设计](docs/resource-scheduler-design.md)。
 
-YuNet 为 MIT；MiVOLO 仓库代码为 Apache-2.0；官方 HF v2 仓库/权重标注
-**CC-BY-NC-4.0**，商用需另获授权。当前开发选型不代表已获得商业授权，也未进行付费采购。
+YuNet 使用 MIT 许可，MiVOLO 仓库代码使用 Apache-2.0。锁定版本的 MiVOLO v2 权重按
+**CC-BY-NC-4.0** 记录，商用前应确认该版本权重的授权。 [锁定版本与许可](src/sonakit/capabilities/image_minor_detection/assets/README.md)
 保留作者归属和许可证，详见
-[`image_minor_screening/assets/README.md`](src/sonakit/capabilities/image_minor_screening/assets/README.md) 与
+[`image_minor_detection/assets/README.md`](src/sonakit/capabilities/image_minor_detection/assets/README.md) 与
 [`vendor/mivolo-runtime/README.md`](vendor/mivolo-runtime/README.md)。
 
-`uv run pytest tests/test_image_minor_screening.py tests/test_age_model_download.py` 包括契约/逻辑测试、
+`uv run pytest tests/test_image_minor_detection.py tests/test_age_model_download.py` 包括契约/逻辑测试、
 官方预处理数值验证、源码完整性与下载校验，以及真实模型的断网冒烟测试。
 未准备真实权重时，真实模型测试会明确跳过；发布前必须准备并确认该测试实际执行。
 NASA 公共领域示例仅验证检测和真实模型链路，不验证真实年龄或未成年人准确率。
@@ -460,7 +456,7 @@ docker run --rm --network none --read-only \
 
 尚未完成业务年龄数据集评测，未验证未成年人整图漏放率、成年人误拦截率、不同人群偏差和
 生产机器上的 P95 延迟。上线前应按身份划分独立测试集，重点评估 13–17 岁、18–25 岁、
-多人图、小脸和不同拍摄条件，并连同 `unknown` 比例、覆盖率和置信区间报告结果。
+多人图、小脸和不同拍摄条件，并连同无法评估率、覆盖率和置信区间报告结果。
 
 ## 二维码生成
 

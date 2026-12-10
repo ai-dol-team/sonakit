@@ -14,7 +14,7 @@ from time import monotonic
 import cv2
 import numpy as np
 
-from .models import DEFAULT_POLICY, AgePolicy, MinorScreeningReason
+from .models import DEFAULT_POLICY, AgePolicy, MinorDetectionReason
 
 ASSETS = Path(__file__).parent / "assets"
 MANIFEST = json.loads((ASSETS / "manifest.json").read_text())
@@ -35,7 +35,8 @@ class FaceCandidate:
 @dataclass(frozen=True)
 class FaceScan:
     faces: list[FaceCandidate]
-    reasons: list[MinorScreeningReason]
+    reasons: list[MinorDetectionReason]
+    detector_wait_seconds: float = 0
 
 
 def detection_tiles(
@@ -146,32 +147,35 @@ class LocalAgeProvider:
         self._detect_view(np.zeros((320, 320, 3), dtype=np.uint8))
         self._infer(np.zeros((384, 384, 3), dtype=np.uint8))
 
-    def _detect_view(self, bgr: np.ndarray) -> np.ndarray:
+    def _detect_view(self, bgr: np.ndarray) -> tuple[np.ndarray, float]:
         height, width = bgr.shape[:2]
         padded = cv2.copyMakeBorder(bgr, 0, (-height) % 32, 0, (-width) % 32, cv2.BORDER_CONSTANT)
+        queued_at = monotonic()
         with self._lock:
+            wait_seconds = monotonic() - queued_at
             self._detector.setInputSize((padded.shape[1], padded.shape[0]))
             _, rows = self._detector.detect(padded)
         if rows is None:
-            return np.empty((0, 15), dtype=np.float32)
+            return np.empty((0, 15), dtype=np.float32), wait_seconds
         if rows.ndim != 2 or rows.shape[1] != 15 or not np.isfinite(rows).all():
             raise ValueError("Invalid face detector output")
         if (rows[:, 2:4] <= 0).any() or (rows[:, 14] < 0).any() or (rows[:, 14] > 1).any():
             raise ValueError("Invalid face detector geometry or score")
-        return rows
+        return rows, wait_seconds
 
     def scan(self, rgb: np.ndarray, *, max_faces: int, max_tiles: int, deadline: float) -> FaceScan:
         height, width = rgb.shape[:2]
         tiles, reduced = detection_tiles(width, height, max_tiles)
         views = [(0, 0, width, height), *tiles]
-        reasons = [MinorScreeningReason.DETECTION_LIMIT] if reduced else []
+        reasons = [MinorDetectionReason.DETECTION_LIMIT] if reduced else []
         candidates: list[FaceCandidate] = []
+        detector_wait = 0.0
         for left, top, right, bottom in views:
             if len(candidates) >= DETECTION_TOP_K:
-                reasons.append(MinorScreeningReason.DETECTION_LIMIT)
+                reasons.append(MinorDetectionReason.DETECTION_LIMIT)
                 break
             if monotonic() >= deadline:
-                reasons.append(MinorScreeningReason.TIME_LIMIT)
+                reasons.append(MinorDetectionReason.TIME_LIMIT)
                 break
             view = rgb[top:bottom, left:right]
             scale = min(1.0, DETECTION_EDGE / max(view.shape[:2]))
@@ -180,11 +184,12 @@ class LocalAgeProvider:
                     view,
                     (max(1, round(view.shape[1] * scale)), max(1, round(view.shape[0] * scale))),
                 )
-            rows = self._detect_view(cv2.cvtColor(view, cv2.COLOR_RGB2BGR))
+            rows, wait_seconds = self._detect_view(cv2.cvtColor(view, cv2.COLOR_RGB2BGR))
+            detector_wait += wait_seconds
             sx = (right - left) / view.shape[1]
             sy = (bottom - top) / view.shape[0]
             if len(rows) >= DETECTION_TOP_K:
-                reasons.append(MinorScreeningReason.DETECTION_LIMIT)
+                reasons.append(MinorDetectionReason.DETECTION_LIMIT)
             for row in rows[: DETECTION_TOP_K - len(candidates)]:
                 x, y, w, h = row[:4] * [sx, sy, sx, sy]
                 x, y = float(x) + left, float(y) + top
@@ -202,21 +207,21 @@ class LocalAgeProvider:
                     )
                 )
         if len(candidates) >= DETECTION_TOP_K:
-            reasons.append(MinorScreeningReason.DETECTION_LIMIT)
+            reasons.append(MinorDetectionReason.DETECTION_LIMIT)
         if monotonic() >= deadline:
-            reasons.append(MinorScreeningReason.TIME_LIMIT)
+            reasons.append(MinorDetectionReason.TIME_LIMIT)
         if not candidates:
-            return FaceScan([], list(dict.fromkeys(reasons)))
+            return FaceScan([], list(dict.fromkeys(reasons)), detector_wait)
         # Prefer a fully contained face over a duplicate cut off by a tile seam.
         ranks = [face.score + (0 if face.clipped else 1) for face in candidates]
         indices = cv2.dnn.NMSBoxes([list(face.box) for face in candidates], ranks, 0.0, 0.3)
         faces = [candidates[int(i)] for i in np.asarray(indices).reshape(-1)]
         faces.sort(key=lambda face: face.score, reverse=True)
         if len(faces) > max_faces:
-            reasons.append(MinorScreeningReason.FACE_LIMIT)
+            reasons.append(MinorDetectionReason.FACE_LIMIT)
         if monotonic() >= deadline:
-            reasons.append(MinorScreeningReason.TIME_LIMIT)
-        return FaceScan(faces[:max_faces], list(dict.fromkeys(reasons)))
+            reasons.append(MinorDetectionReason.TIME_LIMIT)
+        return FaceScan(faces[:max_faces], list(dict.fromkeys(reasons)), detector_wait)
 
     def estimate(self, rgb: np.ndarray, face: FaceCandidate) -> float:
         x, y, w, h = face.box
@@ -243,21 +248,21 @@ def validate_age_output(raw: np.ndarray) -> float:
 
 def quality_reasons(
     rgb: np.ndarray, face: FaceCandidate, policy: AgePolicy = DEFAULT_POLICY
-) -> list[MinorScreeningReason]:
+) -> list[MinorDetectionReason]:
     x, y, w, h = face.box
     reasons = []
     if face.score < policy.min_detection_score:
-        reasons.append(MinorScreeningReason.LOW_SCORE)
+        reasons.append(MinorDetectionReason.LOW_SCORE)
     if min(w, h) < policy.min_face_side:
-        reasons.append(MinorScreeningReason.SMALL)
+        reasons.append(MinorDetectionReason.SMALL)
     if face.clipped:
-        reasons.append(MinorScreeningReason.CLIPPED)
+        reasons.append(MinorDetectionReason.CLIPPED)
     points = face.landmarks
     # YuNet: right eye, left eye, nose, right mouth corner, left mouth corner.
     eye_vector = points[1] - points[0]
     distance = float(np.linalg.norm(eye_vector))
     if distance < policy.min_eye_distance:
-        reasons.append(MinorScreeningReason.SMALL)
+        reasons.append(MinorDetectionReason.SMALL)
     if distance > 0:
         horizontal = eye_vector / distance
         vertical = np.array([-horizontal[1], horizontal[0]])
@@ -271,16 +276,16 @@ def quality_reasons(
             or (points[:, 1] < y).any()
             or (points[:, 1] > y + h).any()
         ):
-            reasons.append(MinorScreeningReason.POSE)
+            reasons.append(MinorDetectionReason.POSE)
     gray = cv2.cvtColor(rgb[y : y + h, x : x + w], cv2.COLOR_RGB2GRAY)
     normalized = cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
     if float(cv2.Laplacian(normalized, cv2.CV_64F).var()) < policy.min_sharpness:
-        reasons.append(MinorScreeningReason.BLUR)
+        reasons.append(MinorDetectionReason.BLUR)
     mean = float(normalized.mean())
     clipped_fraction = float(((normalized < 10) | (normalized > 245)).mean())
     if (
         not policy.min_mean_luma <= mean <= policy.max_mean_luma
         or clipped_fraction > policy.max_clipped_luma_fraction
     ):
-        reasons.append(MinorScreeningReason.LIGHT)
+        reasons.append(MinorDetectionReason.LIGHT)
     return list(dict.fromkeys(reasons))

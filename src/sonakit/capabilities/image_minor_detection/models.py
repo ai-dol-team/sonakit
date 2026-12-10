@@ -3,14 +3,14 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from sonakit.core.openapi import ErrorResponse
+
 
 class AgePolicy(BaseModel):
     """Thresholds shared by production inference and offline calibration."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    minor_below: float = Field(default=16, gt=0, le=18)
-    adult_from: float = Field(default=25, ge=18, le=122)
     min_detection_score: float = Field(default=0.8, ge=0.6, le=1)
     min_face_side: int = Field(default=64, ge=1)
     min_eye_distance: float = Field(default=20, gt=0)
@@ -25,23 +25,16 @@ class AgePolicy(BaseModel):
 
     @model_validator(mode="after")
     def validate_ranges(self):
-        if self.minor_below >= self.adult_from:
-            raise ValueError("The age policy must have a gray zone.")
         if self.min_nose_drop > self.max_nose_drop or self.min_mean_luma > self.max_mean_luma:
             raise ValueError("Quality threshold ranges must be ordered.")
         return self
 
 
 DEFAULT_POLICY = AgePolicy()
+AGE_THRESHOLD = 18.0
 
 
-class MinorScreeningStatus(StrEnum):
-    MINOR_SUSPECTED = "minor_suspected"
-    NO_MINOR_DETECTED = "no_minor_detected"
-    UNKNOWN = "unknown"
-
-
-class MinorScreeningReason(StrEnum):
+class MinorDetectionReason(StrEnum):
     NO_FACE = "no_face_detected"
     LOW_SCORE = "face_confidence_low"
     SMALL = "face_too_small"
@@ -49,12 +42,10 @@ class MinorScreeningReason(StrEnum):
     BLUR = "face_blurred"
     LIGHT = "poor_lighting"
     POSE = "pose_or_landmarks_unreliable"
-    BORDERLINE = "age_uncertain"
-    MINOR = "age_below_minor_policy"
-    ADULT = "adult_policy_satisfied"
     FACE_LIMIT = "face_limit_exceeded"
     DETECTION_LIMIT = "detection_budget_exceeded"
     TIME_LIMIT = "processing_budget_exceeded"
+    INFERENCE_FAILED = "age_inference_failed"
 
 
 Pixel = Annotated[int, Field(ge=0)]
@@ -66,8 +57,7 @@ class FaceScreeningResult(BaseModel):
         description="[x, y, width, height] in orientation-corrected original-image pixels."
     )
     detection_score: float = Field(ge=0, le=1, description="Face detection confidence only.")
-    status: MinorScreeningStatus
-    reasons: list[MinorScreeningReason]
+    reasons: list[MinorDetectionReason]
     estimated_age: float | None = Field(
         default=None,
         ge=0,
@@ -76,19 +66,34 @@ class FaceScreeningResult(BaseModel):
     )
 
 
-class MinorScreeningResponse(BaseModel):
+class MinorDetectionDiagnostics(BaseModel):
     width: int = Field(gt=0)
     height: int = Field(gt=0)
-    status: MinorScreeningStatus
     age_threshold: Literal[18] = 18
     face_count: int = Field(ge=0, description="Returned faces, capped by the processing limit.")
     analysis_complete: bool = Field(
-        description="Full resolution coverage and scheduled work completed within the budgets."
+        description="The planned full-scale scan and all detected-face assessments completed."
     )
-    coverage: Literal["detected_faces_only"] = "detected_faces_only"
+    coverage: Literal["detected_faces_only"] = Field(
+        default="detected_faces_only",
+        description="Screening coverage is limited to detected faces.",
+    )
     inference_mode: Literal["face_only"] = "face_only"
-    reasons: list[MinorScreeningReason]
+    reasons: list[MinorDetectionReason]
     faces: list[FaceScreeningResult]
     model_version: str
     policy_version: str
     policy_calibrated: Literal[False] = False
+
+
+class MinorDetectionResponse(MinorDetectionDiagnostics):
+    has_suspected_minor: bool = Field(
+        description=(
+            "True when any eligible face has an estimate below 18. False requires complete "
+            "analysis, at least one assessed face, and all estimates at or above 18."
+        )
+    )
+
+
+class MinorDetectionErrorResponse(ErrorResponse):
+    diagnostics: MinorDetectionDiagnostics | None = None

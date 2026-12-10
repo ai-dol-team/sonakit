@@ -13,12 +13,13 @@ from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
-from PIL import Image
+from evaluate_age import iou, match_faces
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 from test_age_docker import encode, expect_error, post, server
 from test_age_photo_docker import begin_slow_upload, worker_high_water_kib
 
-from sonakit.capabilities.image_minor_screening.provider import detection_tiles
-from sonakit.capabilities.image_minor_screening.service import MAX_TILES
+from sonakit.capabilities.image_minor_detection.provider import detection_tiles
+from sonakit.capabilities.image_minor_detection.service import MAX_TILES
 
 Box = tuple[int, int, int, int]
 # Face rectangle annotated on the 512 × 512 NASA reference in display coordinates.
@@ -44,9 +45,9 @@ def report(case: str, **values) -> None:
     print(json.dumps({"case": case, **values}, sort_keys=True), flush=True)
 
 
-def verify_grid(width: int, height: int) -> None:
-    tiles, reduced = detection_tiles(width, height, MAX_TILES)
-    assert not reduced
+def verify_grid(width: int, height: int, *, reduced: bool = False) -> None:
+    tiles, actual_reduced = detection_tiles(width, height, MAX_TILES)
+    assert actual_reduced == reduced
     x_spans = sorted({(x, right) for x, _, right, _ in tiles})
     y_spans = sorted({(y, bottom) for _, y, _, bottom in tiles})
     assert len(x_spans) * len(y_spans) == len(tiles)
@@ -58,7 +59,13 @@ def verify_grid(width: int, height: int) -> None:
         )
     min_overlap = min(overlaps)
     assert min_overlap >= 64
-    report("native_grid", dimensions=[width, height], tiles=len(tiles), min_overlap_px=min_overlap)
+    report(
+        "grid",
+        dimensions=[width, height],
+        reduced=reduced,
+        tiles=len(tiles),
+        min_overlap_px=min_overlap,
+    )
 
 
 def place_faces(
@@ -92,55 +99,35 @@ def sample_placements(width: int, height: int, sizes: tuple[int, ...]):
         yield size, "tile_seam", 1024, height // 2 + offset
 
 
-def intersection_over_union(first: Box, second: Box) -> float:
-    x1, y1, width1, height1 = first
-    x2, y2, width2, height2 = second
-    overlap = max(0, min(x1 + width1, x2 + width2) - max(x1, x2)) * max(
-        0, min(y1 + height1, y2 + height2) - max(y1, y2)
-    )
-    return overlap / (width1 * height1 + width2 * height2 - overlap)
-
-
-def match_faces(labels: list[Reference], faces: list[dict]) -> dict:
+def measure_faces(labels: list[Reference], faces: list[dict]) -> dict:
     detections = [tuple(face["box"]) for face in faces]
-    pairs = sorted(
-        (
-            (intersection_over_union(label.box, prediction), actual, predicted)
-            for actual, label in enumerate(labels)
-            for predicted, prediction in enumerate(detections)
-        ),
-        reverse=True,
-    )
-    matches = {}
-    used_predictions = set()
-    for iou, actual, predicted in pairs:
-        if iou < 0.5:
-            break
-        if actual in matches or predicted in used_predictions:
-            continue
-        matches[actual] = (predicted, iou)
-        used_predictions.add(predicted)
-
+    matches, duplicates = match_faces([label.box for label in labels], detections)
     records = []
     for index, label in enumerate(labels):
         result = {"size": label.size, "location": label.location}
         if index in matches:
-            predicted, iou = matches[index]
+            predicted = matches[index]
             expected_x, expected_y, expected_w, expected_h = label.box
             x, y, width, height = detections[predicted]
             center_error = math.hypot(
                 x + width / 2 - (expected_x + expected_w / 2),
                 y + height / 2 - (expected_y + expected_h / 2),
             )
-            result.update(iou=round(iou, 4), center_error_px=round(center_error, 2))
+            result.update(
+                iou=round(iou(label.box, detections[predicted]), 4),
+                center_error_px=round(center_error, 2),
+                has_age_estimate=faces[predicted].get("estimated_age") is not None,
+                reasons=faces[predicted]["reasons"],
+            )
         records.append(result)
-    duplicate_indices = {
-        predicted for iou, _, predicted in pairs if iou >= 0.5 and predicted not in used_predictions
-    }
     return {
         "labels": records,
-        "duplicates": len(duplicate_indices),
-        "unmatched_detections": len(detections) - len(used_predictions),
+        "duplicates": duplicates,
+        "other_unmatched_detections": len(detections) - len(matches) - duplicates,
+        "missed_labels": len(labels) - len(matches),
+        "matched_without_estimate": sum(
+            record.get("has_age_estimate") is False for record in records
+        ),
         "center_error_p95_px": percentile(
             [item["center_error_px"] for item in records if "iou" in item], 0.95
         ),
@@ -154,7 +141,7 @@ def timed_post(base: str, name: str, payload: bytes) -> dict:
         "name": name,
         "code": status,
         "ms": round((monotonic() - started) * 1000),
-        "complete": body.get("analysis_complete", False),
+        "complete": body.get("diagnostics", body).get("analysis_complete", False),
         "response": body,
     }
 
@@ -162,18 +149,29 @@ def timed_post(base: str, name: str, payload: bytes) -> dict:
 def inspect_coverage(base: str, name: str, size: tuple[int, int], labels, payload) -> dict:
     row = timed_post(base, name, payload)
     result = row.pop("response")
-    assert row["code"] == 200, result
-    assert (result["width"], result["height"]) == size
-    assert result["face_count"] == len(result["faces"])
-    for face in result["faces"]:
+    if row["code"] == 200:
+        assert isinstance(result.get("has_suspected_minor"), bool), result
+    else:
+        assert row["code"] in {422, 503, 504} and "has_suspected_minor" not in result, result
+    diagnostics = result if row["code"] == 200 else result["diagnostics"]
+    assert (diagnostics["width"], diagnostics["height"]) == size
+    assert diagnostics["face_count"] == len(diagnostics["faces"])
+    for face in diagnostics["faces"]:
         x, y, width, height = face["box"]
         assert 0 <= x < x + width <= size[0] and 0 <= y < y + height <= size[1]
     if not row["complete"]:
-        assert result["reasons"]
-        assert result["status"] in {"minor_suspected", "unknown"}
-    measurement = match_faces(labels, result["faces"])
-    report(name, **row, reasons=result["reasons"], **measurement)
-    return {**row, **measurement}
+        assert diagnostics["reasons"] or any(face["reasons"] for face in diagnostics["faces"])
+        if row["code"] == 200:
+            assert result["has_suspected_minor"] is True
+    measurement = measure_faces(labels, diagnostics["faces"])
+    row.update(
+        has_suspected_minor=result.get("has_suspected_minor"),
+        error_code=result.get("code"),
+        reasons=diagnostics["reasons"],
+        **measurement,
+    )
+    report(name, **row)
+    return row
 
 
 def jpeg_for_display(photo: Image.Image, exif_rotated: bool) -> bytes:
@@ -200,7 +198,15 @@ def coverage(base: str, patch: Image.Image) -> bytes:
             row = inspect_coverage(
                 base, f"faces_{width}x{height}_{index + 1}", (width, height), truth, payload
             )
-            assert row["complete"], row
+            assert all(
+                reason
+                not in {
+                    "detection_budget_exceeded",
+                    "face_limit_exceeded",
+                    "processing_budget_exceeded",
+                }
+                for reason in row["reasons"]
+            ), row
             photo_rows.append(row)
 
     labels = [label for row in photo_rows for label in row["labels"]]
@@ -216,7 +222,8 @@ def coverage(base: str, patch: Image.Image) -> bytes:
         complete=sum(row["complete"] for row in photo_rows),
         attempted=len(photo_rows),
         duplicates=sum(row["duplicates"] for row in photo_rows),
-        unmatched_detections=sum(row["unmatched_detections"] for row in photo_rows),
+        other_unmatched_detections=sum(row["other_unmatched_detections"] for row in photo_rows),
+        matched_without_estimate=sum(row["matched_without_estimate"] for row in photo_rows),
         center_error_p95_px=percentile(
             [label["center_error_px"] for label in labels if "iou" in label], 0.95
         ),
@@ -230,14 +237,60 @@ def coverage(base: str, patch: Image.Image) -> bytes:
     )
     with crowd:
         payload = jpeg_for_display(crowd, False)
-    inspect_coverage(base, "crowd_36", (4000, 3000), truth, payload)
+    row = inspect_coverage(base, "crowd_36", (4000, 3000), truth, payload)
+    assert not row["complete"] and "face_limit_exceeded" in row["reasons"], row
     return payload
+
+
+def coverage_near_pixel_limit(base: str, patch: Image.Image) -> None:
+    width, height = 7900, 5000
+    verify_grid(width, height, reduced=True)
+    photo, truth = place_faces(
+        Image.new("RGB", (width, height), "gray"),
+        patch,
+        list(sample_placements(width, height, (24, 48, 96))),
+    )
+    with photo:
+        payload = jpeg_for_display(photo, False)
+    row = inspect_coverage(base, "near_40mp", (width, height), truth, payload)
+    assert not row["complete"] and "detection_budget_exceeded" in row["reasons"], row
+
+
+def coverage_conditions(base: str, reference: Image.Image, patch: Image.Image) -> None:
+    # Two overlapping face rectangles with one near the left edge.
+    photo, truth = place_faces(
+        Image.new("RGB", (4000, 3000), "gray"),
+        patch,
+        [(96, "left_edge", 48, 1400), (96, "overlap", 136, 1420)],
+    )
+    with photo:
+        inspect_coverage(base, "edge_overlap", photo.size, truth, jpeg_for_display(photo, False))
+
+    occluded = reference.copy()
+    x, y, width, height = FACE
+    ImageDraw.Draw(occluded).rectangle(
+        (x, y + height // 2, x + width, y + height), fill=(127, 127, 127)
+    )
+    for name, photo in (
+        ("frontal_reference", reference.copy()),
+        ("low_light", ImageEnhance.Brightness(reference).enhance(0.2)),
+        ("blur", reference.filter(ImageFilter.GaussianBlur(10))),
+        ("lower_face_occluded", occluded),
+    ):
+        with photo:
+            inspect_coverage(
+                base,
+                name,
+                photo.size,
+                [Reference(width, name, FACE)],
+                jpeg_for_display(photo, False),
+            )
 
 
 def summarize(name: str, rows: list[dict]) -> None:
     codes = Counter(row["code"] for row in rows)
     recipients = [row for row in rows if row["code"] == 200]
-    assert all(row["code"] in {200, 503} for row in rows), rows
+    assert all(row["code"] in {200, 422, 503, 504} for row in rows), rows
     report(
         name,
         count=len(rows),
@@ -245,7 +298,14 @@ def summarize(name: str, rows: list[dict]) -> None:
         p95_ms=percentile([row["ms"] for row in rows], 0.95),
         successful_p95_ms=percentile([row["ms"] for row in recipients], 0.95),
         completed=sum(row["complete"] for row in recipients),
-        busy_reasons=dict(Counter(row["response"]["detail"] for row in rows if row["code"] == 503)),
+        error_codes=dict(Counter(row["response"]["code"] for row in rows if row["code"] != 200)),
+        busy_reasons=dict(
+            Counter(
+                row["response"].get("reason", row["response"]["code"])
+                for row in rows
+                if row["code"] == 503
+            )
+        ),
         successful_reasons=dict(
             Counter(reason for row in recipients for reason in row["response"]["reasons"])
         ),
@@ -316,6 +376,8 @@ def resource_load(base: str, ordinary: bytes, crowd: bytes) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, required=True)
+    parser.add_argument("--coverage-only", action="store_true")
+    parser.add_argument("--near-pixel-limit", action="store_true", help="Requires extra RAM.")
     args = parser.parse_args()
     with Image.open(args.fixture) as source:
         reference = source.convert("RGB")
@@ -323,9 +385,13 @@ def main() -> None:
     patch = reference.crop(PATCH)
     with server() as base:
         crowd = coverage(base, patch)
-    with server() as base:
-        assert_upload_caps(base)
-        resource_load(base, ordinary, crowd)
+        coverage_conditions(base, reference, patch)
+        if args.near_pixel_limit:
+            coverage_near_pixel_limit(base, patch)
+    if not args.coverage_only:
+        with server() as base:
+            assert_upload_caps(base)
+            resource_load(base, ordinary, crowd)
 
 
 if __name__ == "__main__":

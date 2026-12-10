@@ -64,11 +64,40 @@ HTTP P95 为 3.046 秒。慢上传挂起时先发的一笔小 JPEG 用时 622 ms
 | 20 px | 6/12 | 50% |
 | 24、32、48、64、80、96 px | 每档 12/12 | 每档 100% |
 
-6 张图均完成分析，整体命中 80/108，重复框和未匹配检测框均为 0。匹配框中心
-误差 P95 为 7.43 px，图像 HTTP P95 为 4.715 秒。36 张脸的拥挤合成图返回
-32 个匹配框，重复框为 0，标记 `face_limit_exceeded` 且分析不完整。
+双值契约复测中，6 张图均执行原始尺度扫描，整体命中 80/108，重复框和额外检测框均为 0。
+匹配框中心误差 P95 为 7.43 px。80 个匹配框中 56 个未满足估龄质量条件，6 张图均返回
+`422 / minor_detection_face_quality`。36 张脸的拥挤图返回 32 个匹配框，重复框为 0，
+以 `503 / minor_detection_coverage` 标记 `face_limit_exceeded`。
 24 px 是本地合成样本上六处全检出的最小实测宽度。业务最小可检出尺寸仍需多身份、真实
 自拍和合照标定，估龄质量门槛和检测召回各自验收。
+
+在 Linux arm64、4 vCPU、3 GiB 下补测 7900×5000 JPEG。39.5 MP 图使用 20 个降尺度分块，
+最小重叠 220 px，几何覆盖达到图边，命中 16/18。24 px 脸框命中 4/6，
+48 和 96 px 各命中 6/6。无重复框，中心误差 P95 为 6.08 px。
+HTTP 返回 `503 / minor_detection_coverage`，诊断报告 `detection_budget_exceeded`。
+
+| NASA 素材变体 | 框匹配 | 已匹配且无估龄值 | 重复框 / 额外框 | 中心误差 P95 | HTTP |
+| --- | --- | --- | --- | --- | --- |
+| 原图 | 1/1 | 0/1 | 0/0 | 7.91 px | 200 |
+| 亮度乘以 0.2 | 1/1 | 0/1 | 0/0 | 8.54 px | 200 |
+| 高斯模糊半径 10 px | 1/1 | 1/1 | 0/1 | 0.71 px | 422 |
+| 遮盖下半脸 | 1/1 | 0/1 | 0/0 | 8.08 px | 200 |
+| 左边缘的两张重叠脸 | 2/2 | 0/2 | 0/0 | 12.97 px | 200 |
+
+亮度变化和下半脸遮挡这两个变体仍得到估龄值。覆盖素材只有一张标注正脸及其变体。
+真实侧脸、不同肤色和光照、自然遮挡、多人场景及 18 岁阈值两侧的年龄风险仍待业务集验证。
+按人标注条件后，同一评测脚本可报告各组召回、无法估龄率、坐标误差和独立身份数。
+[标注与验收方法](age-evaluation.md)
+
+```bash
+docker build -t sonakit:minor-detection-final .
+docker run --rm --cpus 4 --memory 3g --network none --read-only \
+  --tmpfs /tmp:rw,nosuid,noexec,size=128m \
+  --mount "type=bind,src=$PWD/scripts,dst=/checks,readonly" \
+  --mount "type=bind,src=$PWD/tests/fixtures/age/astronaut.png,dst=/astronaut.png,readonly" \
+  sonakit:minor-detection-final python /checks/test_age_capacity_docker.py \
+  --fixture /astronaut.png --coverage-only --near-pixel-limit
+```
 
 ### 资源边界复测
 
@@ -89,14 +118,14 @@ HTTP P95 为 3.046 秒。慢上传挂起时先发的一笔小 JPEG 用时 622 ms
 混合测试 worker 进程峰值 RSS 为 1,201,992 KiB（约 1.15 GiB）。慢上传结束后
 普通小图返回 200，分析完整。该内存配置下，图片通过公开输入上限校验后仍可能收到 503。
 
-在仓库根目录运行以下命令可重测。脚本输出逐图和汇总 JSONL。
+以下命令用当前版本复跑资源边界场景。脚本输出逐图和汇总 JSONL。
 
 ```bash
 docker run --rm --cpus 4 --memory 2g --network none --read-only \
   --tmpfs /tmp:rw,nosuid,noexec,size=128m \
   --mount "type=bind,src=$PWD/scripts,dst=/checks,readonly" \
   --mount "type=bind,src=$PWD/tests/fixtures/age/astronaut.png,dst=/astronaut.png,readonly" \
-  sonakit:age-production-local python /checks/test_age_capacity_docker.py --fixture /astronaut.png
+  sonakit:minor-detection-final python /checks/test_age_capacity_docker.py --fixture /astronaut.png
 ```
 
 另用 4 vCPU、3 GiB 的最终镜像验证单张 39.5 MP JPEG。HTTP 返回 200，用时
@@ -160,14 +189,14 @@ monkey patch、第三方源码修改、伪造模块、旧模型兼容分支或�
 ## 尚未完成与已知覆盖缺口
 
 - 尚无真实年龄标注的业务测试集。未测量未成年人整图漏放率、成年人误拦截率、
-  人群差异、校准效果及生产负载 P95；固定年龄灰区属于未经校准的启发式策略。
+  人群差异、校准效果及生产负载 P95。按估计年龄 18.0 岁划分的策略仍待校准。
 - NASA 公共领域成年人物示例及其合成多人图只证明模型链路可运行，不能证明年龄准确率。
   疑似未成年、临界年龄等决策分支由逻辑测试验证，不作为真实未成年人识别效果证据。
 - 质量中的姿态检查只是 YuNet 眼鼻关键点几何代理，不是真实头姿估计。
   真实示例旋转约 30–50°时，关键点可能仍呈近水平，导致该门控漏判；
   一张 60°图触发门控的测试通过并不能消除此缺口。
-- 只覆盖已检出人脸；没有人体覆盖、专用遮挡、活体或分布外识别。
-  `analysis_complete=true` 不保证发现所有人物，`no_minor_detected` 不保证整图没有未成年人。
+- 当前覆盖范围为已检出人脸。全图人物覆盖、专用遮挡、活体和分布外识别仍待独立验收。
+  `analysis_complete=true` 和 `has_suspected_minor=false` 均以该人脸覆盖范围为准。
 - 本次实际验证平台为本机 macOS arm64 / Python 3.11 和 Docker Linux aarch64 / Python 3.11。
   Python 3.12 及 Linux x86_64 未实际运行验证。
 - MiVOLO v2 官方仓库/权重标注 CC-BY-NC-4.0，商用需另获授权；本次未采购授权。
@@ -178,7 +207,7 @@ Starlette/httpx 弃用提示，不影响功能。
 
 ## 重跑与证据
 
-完整命令见主 README 的“图片未成年人筛查 / 验证范围”。黑盒入口：
+完整命令见主 README 的“图片疑似未成年人检测 / 许可与验证范围”。黑盒入口包括以下脚本。
 
 - `scripts/test_age_docker.py`
 - `scripts/test_docker_regression.py`

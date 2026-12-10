@@ -6,16 +6,17 @@ from time import perf_counter
 
 import cv2
 import structlog
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 
-from sonakit.api.router import api_router
+from sonakit.api.router import MEDIA_POST_PATHS, api_router
 from sonakit.capabilities import CAPABILITY_MODULES
 from sonakit.core.config import get_settings
-from sonakit.core.errors import CapabilityError
+from sonakit.core.errors import CapabilityError, capability_error_response
 from sonakit.core.logging import configure_logging
 from sonakit.core.observability import bind_request_context, serialize_exception
 from sonakit.core.resource_middleware import ResourceMiddleware
@@ -63,7 +64,7 @@ app = FastAPI(
             "description": "Detect body regions and black out selected categories locally.",
         },
         {
-            "name": "Image Minor Screening",
+            "name": "Image Minor Detection",
             "description": (
                 "Screen detected faces in a photo for possible minors using local models."
             ),
@@ -109,7 +110,7 @@ if settings.cors_origins:
     )
 
 
-app.add_middleware(ResourceMiddleware)
+app.add_middleware(ResourceMiddleware, paths=MEDIA_POST_PATHS)
 
 
 @app.middleware("http")
@@ -124,9 +125,15 @@ async def request_context(request: Request, call_next):
             require_request_id=requires_request_id,
         )
     except ValueError as exc:
+        context = bind_request_context(request_id=None, require_request_id=False)
         return JSONResponse(
             status_code=400,
-            content={"code": "invalid_request_id", "detail": str(exc)},
+            content={
+                "code": "invalid_request_id",
+                "detail": str(exc),
+                "request_id": context.request_id,
+            },
+            headers={"X-Request-ID": context.request_id},
         )
     request.state.request_id = context.request_id
     started_at = perf_counter()
@@ -164,16 +171,7 @@ async def capability_error_handler(request: Request, exc: CapabilityError) -> JS
         http_status_code=exc.status_code,
         path=request.url.path,
     )
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={
-            "code": exc.code,
-            "detail": exc.detail,
-            "request_id": request.state.request_id,
-            **({"reason": exc.reason} if exc.reason else {}),
-        },
-        headers=({"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None),
-    )
+    return capability_error_response(exc, request.state.request_id)
 
 
 @app.exception_handler(RequestValidationError)

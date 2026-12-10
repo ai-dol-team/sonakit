@@ -6,14 +6,19 @@ import pillow_heif
 import pytest
 from PIL import Image, ImageCms, ImageDraw
 
-from sonakit.capabilities.image_minor_screening import provider, service
-from sonakit.capabilities.image_minor_screening.models import MinorScreeningReason
-from sonakit.capabilities.image_minor_screening.provider import (
+from sonakit.capabilities.image_minor_detection import provider, service
+from sonakit.capabilities.image_minor_detection.models import MinorDetectionReason
+from sonakit.capabilities.image_minor_detection.provider import (
     FaceScan,
     LocalAgeProvider,
     detection_tiles,
 )
-from sonakit.core.errors import ImageTooLargeError, InvalidImageError, UnsupportedImageFormatError
+from sonakit.core.errors import (
+    CapabilityError,
+    ImageTooLargeError,
+    InvalidImageError,
+    UnsupportedImageFormatError,
+)
 from sonakit.media.images import AGE_PHOTO_FORMATS, decode_image, flatten_alpha, prepare_image
 
 
@@ -127,13 +132,13 @@ def test_empty_native_detection_that_returns_late_is_incomplete(monkeypatch):
 
     def detect(_):
         clock[0] = deadline + 1
-        return np.empty((0, 15))
+        return np.empty((0, 15)), 0
 
     monkeypatch.setattr(runtime, "_detect_view", detect)
     result = runtime.scan(
         np.zeros((32, 32, 3), np.uint8), max_faces=1, max_tiles=1, deadline=deadline
     )
-    assert result.faces == [] and result.reasons == [MinorScreeningReason.TIME_LIMIT]
+    assert result.faces == [] and result.reasons == [MinorDetectionReason.TIME_LIMIT]
 
 
 def test_decode_time_counts_toward_processing_budget(monkeypatch):
@@ -153,10 +158,13 @@ def test_decode_time_counts_toward_processing_budget(monkeypatch):
 
     monkeypatch.setattr(service, "decode_image", slow)
     monkeypatch.setattr(service, "_get_provider", load_model)
-    result = service.screen_image(raw)
-    assert (result.width, result.height) == image.size
-    assert not result.analysis_complete and result.status == "unknown"
-    assert MinorScreeningReason.TIME_LIMIT in result.reasons
+    with pytest.raises(CapabilityError) as error:
+        service.screen_image(raw)
+    details = error.value.diagnostics
+    assert error.value.status_code == 504
+    assert (details["width"], details["height"]) == image.size
+    assert not details["analysis_complete"]
+    assert MinorDetectionReason.TIME_LIMIT in details["reasons"]
 
 
 def test_age_model_input_preserves_16_bit_grayscale_range(monkeypatch):
@@ -172,7 +180,9 @@ def test_age_model_input_preserves_16_bit_grayscale_range(monkeypatch):
             return FaceScan([], [])
 
     monkeypatch.setattr(service, "_get_provider", Backend)
-    assert service.screen_image(output.getvalue()).analysis_complete
+    with pytest.raises(CapabilityError) as error:
+        service.screen_image(output.getvalue())
+    assert error.value.code == "minor_detection_no_face"
 
 
 def test_cross_tile_nms_prefers_intact_face(monkeypatch):
@@ -180,7 +190,7 @@ def test_cross_tile_nms_prefers_intact_face(monkeypatch):
     rows = iter(
         [[], [[950, 290, 90, 100, *([0] * 10), 0.99]], [[174, 290, 90, 100, *([0] * 10), 0.9]]]
     )
-    monkeypatch.setattr(runtime, "_detect_view", lambda _: np.asarray(next(rows)))
+    monkeypatch.setattr(runtime, "_detect_view", lambda _: (np.asarray(next(rows)), 0))
     scan = runtime.scan(
         np.zeros((700, 1800, 3), np.uint8),
         max_faces=10,

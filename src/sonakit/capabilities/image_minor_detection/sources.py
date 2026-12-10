@@ -11,6 +11,7 @@ from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from sonakit.core.errors import CapabilityError, ImageTooLargeError
+from sonakit.core.request_body import IMAGE_SOURCE_JSON_OVERHEAD_BYTES, base64_data_limit
 from sonakit.core.resources import run_work
 from sonakit.media.images import AGE_PHOTO_FORMATS
 
@@ -19,7 +20,6 @@ from .upload import read_bounded_body, read_image_upload, request_media_type
 RAW_MEDIA_TYPES = frozenset(
     {"application/octet-stream", "image/heic", *(item.media_type for item in AGE_PHOTO_FORMATS)}
 )
-_JSON_OVERHEAD = 4096
 
 
 class Base64Source(BaseModel):
@@ -68,7 +68,7 @@ def decode_source(body: bytes, maximum: int) -> bytes | URLSource:
     if isinstance(source, URLSource):
         return source
     encoded = source.data
-    if len(encoded) > 4 * ((maximum + 2) // 3):
+    if len(encoded) > base64_data_limit(maximum):
         raise ImageTooLargeError("The decoded image exceeds the file size limit.")
     try:
         if len(encoded) % 4:
@@ -90,7 +90,9 @@ async def read_source(request: Request, maximum: int) -> bytes | URLSource:
     if media_type.decode("latin1") in RAW_MEDIA_TYPES:
         return await read_bounded_body(request, maximum)
     if media_type == b"application/json":
-        body = await read_bounded_body(request, 4 * ((maximum + 2) // 3) + _JSON_OVERHEAD)
+        body = await read_bounded_body(
+            request, base64_data_limit(maximum) + IMAGE_SOURCE_JSON_OVERHEAD_BYTES
+        )
         return await run_work(
             request,
             lambda: decode_source(body, maximum),

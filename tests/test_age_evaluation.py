@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from sonakit.capabilities.image_minor_screening.models import MinorScreeningResponse
+from sonakit.capabilities.image_minor_detection.models import MinorDetectionResponse
 
 BOX = (10, 10, 80, 80)
 
@@ -23,18 +23,19 @@ def example(evaluator, image, split, people, **groups):
     return evaluator.Example(image=image, split=split, people=people, groups=groups)
 
 
-def response(status, boxes=(), *, complete=True):
-    return MinorScreeningResponse(
+def response(suspected, boxes=(), *, complete=True):
+    return MinorDetectionResponse(
         width=400,
         height=300,
-        status=status,
+        has_suspected_minor=suspected,
         face_count=len(boxes),
         analysis_complete=complete,
         reasons=[],
         model_version="model",
         policy_version="policy",
         faces=[
-            {"box": box, "detection_score": 0.91, "status": status, "reasons": []} for box in boxes
+            {"box": box, "detection_score": 0.91, "estimated_age": 20, "reasons": []}
+            for box in boxes
         ],
     )
 
@@ -115,11 +116,11 @@ def test_report_includes_missed_minors_and_keeps_errors_in_denominator(evaluator
     assert clusters[0] == clusters[1]
     assert len(set(clusters)) == 4
     outcomes = [
-        evaluator.Outcome(rows[0], clusters[0], 200, response("no_minor_detected", (BOX, BOX))),
-        evaluator.Outcome(rows[1], clusters[1], 190, response("no_minor_detected", (BOX,))),
-        evaluator.Outcome(rows[2], clusters[2], 140, response("minor_suspected", (BOX,))),
+        evaluator.Outcome(rows[0], clusters[0], 200, response(False, (BOX, BOX))),
+        evaluator.Outcome(rows[1], clusters[1], 190, response(False, (BOX,))),
+        evaluator.Outcome(rows[2], clusters[2], 140, response(True, (BOX,))),
         evaluator.Outcome(rows[3], clusters[3], 20, error="invalid_image"),
-        evaluator.Outcome(rows[4], clusters[4], 40, response("unknown", (), complete=False)),
+        evaluator.Outcome(rows[4], clusters[4], 40, error="minor_detection_face_quality"),
     ]
     report = evaluator.make_report(outcomes)
     overall = report["overall"]
@@ -127,11 +128,11 @@ def test_report_includes_missed_minors_and_keeps_errors_in_denominator(evaluator
     assert overall["underage_false_pass"]["identity_components"] == 1
     assert overall["adult_false_block"]["fraction"] == 0.5
     assert overall["adult_not_cleared"]["fraction"] == 1
-    assert overall["unknown"]["fraction"] == 0.4
+    assert overall["unable_to_evaluate"]["fraction"] == 0.4
     assert overall["analysis_complete"]["fraction"] == 0.6
     assert overall["ground_truth_age_unavailable_images"] == 1
-    assert overall["errors"] == {"invalid_image": 1}
-    assert report["groups"]["device"]["ios"]["unknown"]["fraction"] == 0.5
+    assert overall["errors"] == {"invalid_image": 1, "minor_detection_face_quality": 1}
+    assert report["groups"]["device"]["ios"]["unable_to_evaluate"]["fraction"] == 0.5
     assert report["local_processing_ms_p95"] == 200
 
     detection = report["detection"]
@@ -148,3 +149,66 @@ def test_rate_uses_independent_identity_components_for_uncertainty(evaluator):
     assert clustered["fraction"] == independent["fraction"] == 0
     assert clustered["ci95"][1] > independent["ci95"][1] > 0
     assert evaluator.rate([])["ci95"] is None
+
+
+def test_evaluation_reports_condition_specific_recall_and_unestimated_faces(evaluator):
+    dim = {**person("a", None), "conditions": {"lighting": "low", "occlusion": "clear"}}
+    hidden = {**person("b", None), "conditions": {"lighting": "low", "occlusion": "partial"}}
+    outcomes = [
+        evaluator.Outcome(
+            example(evaluator, "dim.jpg", "holdout", [dim]),
+            0,
+            130,
+            error="minor_detection_face_quality",
+            error_diagnostics={
+                "analysis_complete": True,
+                "faces": [{"box": BOX, "reasons": ["poor_lighting"], "estimated_age": None}],
+            },
+        ),
+        evaluator.Outcome(
+            example(evaluator, "occluded.jpg", "holdout", [hidden]),
+            1,
+            130,
+            error="minor_detection_no_face",
+        ),
+    ]
+    report = evaluator.make_report(outcomes)
+    detection = report["detection"]
+    dim_metrics = detection["by_face_condition"]["lighting"]["low"]
+    assert dim_metrics["recall"]["events"] == 1
+    assert dim_metrics["recall"]["total"] == 2
+    assert dim_metrics["no_age_estimate_among_matched"]["fraction"] == 1
+    assert dim_metrics["matched_center_error_px_p95"] == 0
+    occluded = detection["by_face_condition"]["occlusion"]["partial"]
+    assert occluded["recall"]["fraction"] == 0
+    assert occluded["no_age_estimate_among_matched"]["total"] == 0
+    assert occluded["matched_mean_iou"] is None
+    assert detection["recall_by_face_short_edge_px"]["64-95"]["fraction"] == 0.5
+    assert (
+        detection["matched_faces_by_short_edge_px"]["64-95"]["no_age_estimate_among_matched"][
+            "fraction"
+        ]
+        == 1
+    )
+
+
+def test_holdout_checks_dataset_and_evaluation_contract(tmp_path, evaluator):
+    contract = evaluator.evaluation_contract(evaluator.DEFAULT_POLICY)
+    digest = evaluator.canonical_sha256(contract)
+    assert evaluator.canonical_sha256(evaluator.MANIFEST) == contract["model_manifest_sha256"]
+    report = tmp_path / "calibration.json"
+    report.write_text(
+        json.dumps(
+            {
+                "split": "calibration",
+                "dataset_sha256": "dataset",
+                "evaluation_contract": contract,
+                "evaluation_contract_sha256": digest,
+            }
+        )
+    )
+    evaluator.verify_calibration_report(report, "dataset", digest)
+    with pytest.raises(ValueError, match="dataset differs"):
+        evaluator.verify_calibration_report(report, "changed", digest)
+    with pytest.raises(ValueError, match="model, policy, budgets, or metrics differ"):
+        evaluator.verify_calibration_report(report, "dataset", "changed")

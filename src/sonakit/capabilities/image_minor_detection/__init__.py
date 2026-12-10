@@ -4,11 +4,11 @@ from .router import router
 from .service import validate_runtime
 
 MODULE = CapabilityModule(
-    name="image_minor_screening",
+    name="image_minor_detection",
     description="Screen detected faces in a photo for possible minors using local models.",
-    prefix="/image/minor",
+    prefix="/image/minors",
     router=router,
-    tags=("Image Minor Screening",),
+    tags=("Image Minor Detection",),
     validate_runtime=validate_runtime,
 )
 capability = MODULE
