@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import shutil
+import subprocess
+import sys
 from contextlib import asynccontextmanager
+from io import BytesIO
 from pathlib import Path
 from time import monotonic
 
@@ -10,6 +15,7 @@ from aiohttp import web
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from sonakit.capabilities.video_thumbnail import module
 from sonakit.capabilities.video_thumbnail import service as video_thumbnail_runtime
@@ -144,7 +150,7 @@ async def test_thumbnail_retries_candidate_frames_after_extraction_failure(
     attempts: list[float] = []
 
     async def probe_source(_: str, __: dict[str, str], ___: float) -> VideoProbe:
-        return VideoProbe(10.0, 640, 480)
+        return VideoProbe(duration=10.0, stream_index=0, decode_pixels=640 * 512)
 
     async def extract_frame(
         source: str,
@@ -174,7 +180,7 @@ async def test_thumbnail_does_not_retry_after_timeout(monkeypatch: pytest.Monkey
     attempts = 0
 
     async def probe_source(_: str, __: dict[str, str], ___: float) -> VideoProbe:
-        return VideoProbe(10.0, 640, 480)
+        return VideoProbe(duration=10.0, stream_index=0, decode_pixels=640 * 512)
 
     async def extract_frame(
         *_,
@@ -215,15 +221,149 @@ async def test_thumbnail_deadline_covers_capacity_queue(monkeypatch: pytest.Monk
 @pytest.mark.anyio
 async def test_thumbnail_timeout_cleanup_tolerates_exited_process() -> None:
     class ExitedProcess:
+        stdout = asyncio.StreamReader()
+        stderr = asyncio.StreamReader()
         returncode = None
 
         def kill(self) -> None:
             raise ProcessLookupError
 
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return b"", b""
+        async def wait(self) -> int:
+            return 0
 
-    await VideoThumbnailService._terminate_process(ExitedProcess())  # type: ignore[arg-type]
+    process = ExitedProcess()
+    process.stdout.feed_eof()
+    process.stderr.feed_eof()
+    await VideoThumbnailService._terminate_process(process)  # type: ignore[arg-type]
+
+
+@pytest.mark.anyio
+async def test_processor_drains_diagnostics_without_rejecting_output() -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; sys.stderr.buffer.write(b'x' * 150000); sys.stdout.buffer.write(b'jpeg')",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    output, diagnostics = await VideoThumbnailService()._communicate(
+        process, monotonic() + 5, 4, "extract", {}
+    )
+
+    assert output == b"jpeg"
+    assert process.returncode == 0
+    assert diagnostics.total_bytes == 150_000
+    assert (
+        diagnostics.dropped_bytes == 150_000 - 2 * video_thumbnail_runtime.DIAGNOSTIC_SAMPLE_BYTES
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fallback_succeeds", [True, False])
+async def test_thumbnail_reduces_size_once_after_jpeg_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback_succeeds: bool
+) -> None:
+    service = VideoThumbnailService()
+    source = tmp_path / "staged.mp4"
+    source.touch()
+    jpeg = b"\xff\xd8image\xff\xd9"
+    attempts: list[tuple[str, str, str, str]] = []
+    processes: list[asyncio.subprocess.Process] = []
+    monkeypatch.setattr(video_thumbnail_runtime, "FRAME_OUTPUT_BYTES", len(jpeg))
+
+    async def start_process(binary: str, *args: str, source_fd: int) -> asyncio.subprocess.Process:
+        assert binary == "ffmpeg"
+        seek = args.index("-ss")
+        fine_seek = args.index("-ss", seek + 1)
+        attempts.append(
+            (
+                args[seek + 1],
+                args[fine_seek + 1],
+                args[args.index("-q:v") + 1],
+                args[args.index("-vf") + 1],
+            )
+        )
+        fits = fallback_succeeds and len(attempts) == 2
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]) * int(sys.argv[2]))",
+            (jpeg if fits else b"x").hex(),
+            "1" if fits else "150000",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        processes.append(process)
+        return process
+
+    async def probe_source(*_) -> VideoProbe:
+        return VideoProbe(duration=10.0, stream_index=0, decode_pixels=640 * 512)
+
+    monkeypatch.setattr(service, "_start_process", start_process)
+    monkeypatch.setattr(service, "_probe_source", probe_source)
+    request = VideoThumbnailRequest(video_url="https://media.example.com/video.mp4")
+    if fallback_succeeds:
+        result = await service._create_thumbnail(request, str(source), {}, monotonic() + 5, None)
+        assert result.content == jpeg
+    else:
+        with pytest.raises(CapabilityError) as error:
+            await service._create_thumbnail(request, str(source), {}, monotonic() + 5, None)
+        assert error.value.status_code == 502
+        assert error.value.code == "video_output_too_large"
+
+    first, fallback = attempts
+    assert first[:2] == fallback[:2]
+    assert int(fallback[2]) > int(first[2])
+    assert "iw*0.75" in fallback[3] and "ih*0.75" in fallback[3]
+    assert all(process.returncode is not None for process in processes)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg unavailable"
+)
+async def test_portrait_h264_uses_probed_stream_and_respects_output_bounds(tmp_path: Path) -> None:
+    source = tmp_path / "portrait.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=1080x1920:d=0.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=1920x1200:d=0.5",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-preset",
+            "ultrafast",
+            str(source),
+        ],
+        check=True,
+        timeout=10,
+    )
+    service = VideoThumbnailService(Settings(video_thumbnail_max_output_height=1440))
+
+    async def origin(_request):
+        return web.FileResponse(source)
+
+    async with video_origin(origin) as url:
+        result = await service.create_thumbnail(VideoThumbnailRequest(video_url=url))
+
+    with Image.open(BytesIO(result.content)) as image:
+        assert image.size == (810, 1440)
+        red, green, blue = image.getpixel((0, 0))
+        assert blue > 200 and red < 20 and green < 20
 
 
 @asynccontextmanager

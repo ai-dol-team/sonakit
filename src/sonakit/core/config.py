@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     video_thumbnail_max_duration_seconds: int = Field(default=1_800, ge=1, le=86_400)
     video_thumbnail_max_random_window_seconds: float = Field(default=3.0, ge=0.1, le=60.0)
     video_thumbnail_max_output_width: int = Field(default=1_080, ge=320, le=4_096)
+    video_thumbnail_max_output_height: int = Field(default=1_920, ge=320, le=4_096)
     video_thumbnail_total_timeout_seconds: int = Field(default=60, ge=1, le=600)
 
 

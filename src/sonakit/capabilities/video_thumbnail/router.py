@@ -42,7 +42,7 @@ _THUMBNAIL_HEADERS = {
         413: {"model": ErrorResponse, "description": "The source exceeds the download size limit."},
         422: {
             "model": ErrorResponse,
-            "description": "Video URL or extraction parameters are invalid.",
+            "description": "Invalid request or a video outside supported decoding limits.",
         },
         502: {"model": ErrorResponse, "description": "The remote video could not be processed."},
         503: {

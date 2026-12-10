@@ -351,15 +351,16 @@ curl -X POST http://localhost:62793/api/v1/image/age/estimate \
 ## 视频封面抽帧
 
 `POST /api/v1/video/thumbnail`，请求类型为 `application/json`。服务端先将 HTTP(S) 视频
-写入有界暂存文件，再由 `ffprobe` 和 `ffmpeg` 使用同一个可定位的数据源。默认源文件
-上限为 256 MiB，超限返回 `413`。用完后会释放暂存空间。
+写入有界暂存文件。`ffprobe` 选中第一条实际视频流，`ffmpeg` 从同一条流抽帧。
+默认源文件上限为 256 MiB，超限返回 `413`。解码预算按对齐后的宽高计算，服务硬上限为
+9,437,184 像素，超限返回 `422 video_decode_limit_exceeded`。用完后会释放暂存空间。
 
 | 字段 | 必填 | 默认值 | 规则 |
 |---|---:|---|---|
 | `video_url` | 是 | - | 服务端可访问的 HTTP(S) 视频 URL |
 | `prefer_first_frame` | 否 | `true` | 优先尝试 0.1、0.3、0.5 秒处的帧 |
 | `fallback_random_window_seconds` | 否 | `3.0` | 0.1-3.0 秒的早期随机兜底窗口 |
-| `max_output_width` | 否 | `1080` | 320-1080px，保持原始比例 |
+| `max_output_width` | 否 | `1080` | 320–1080 px，结合服务端宽高上限等比缩小 |
 | `frame_selection_strategy` | 否 | `near_start` | `near_start` 或 `random_cover` |
 | `random_min_ratio` | 否 | `0.15` | `random_cover` 的最小时间比例，0-0.95 |
 | `random_max_ratio` | 否 | `0.85` | `random_cover` 的最大时间比例，0-0.98，且不得小于最小值 |
@@ -374,8 +375,10 @@ curl -X POST http://localhost:62793/api/v1/video/thumbnail \
 ```
 
 成功时响应为 `image/jpeg`，并带有 `X-Frame-Time-Seconds`、`X-Frame-Strategy` 和
-`X-Source-Duration-Seconds`。缺少 `ffprobe` 或 `ffmpeg` 时服务会在启动阶段失败；远端视频
-不可用或无法处理时返回 `502`，排队、探测和抽帧共享 60 秒处理截止时间，超时返回 `504`。
+`X-Source-Duration-Seconds`。JPEG 硬上限为 8 MiB。若首次编码超限，服务会在同一时间点
+缩小尺寸并降低质量重试一次。仍无法得到限额内的 JPEG 时返回 `502 video_output_too_large`。
+缺少 `ffprobe` 或 `ffmpeg` 时服务会在启动阶段失败。远端视频不可用或无法处理时返回
+`502`。排队、探测和抽帧共享默认 60 秒处理截止时间，超时返回 `504`。
 
 ## 错误状态
 
@@ -406,6 +409,7 @@ curl -X POST http://localhost:62793/api/v1/video/thumbnail \
 | `SONAKIT_VIDEO_THUMBNAIL_MAX_SOURCE_BYTES` | `268435456`，视频取源字节上限 |
 | `SONAKIT_VIDEO_THUMBNAIL_MAX_DURATION_SECONDS` | `1800` |
 | `SONAKIT_VIDEO_THUMBNAIL_MAX_OUTPUT_WIDTH` | `1080` |
+| `SONAKIT_VIDEO_THUMBNAIL_MAX_OUTPUT_HEIGHT` | `1920` |
 | `SONAKIT_VIDEO_THUMBNAIL_TOTAL_TIMEOUT_SECONDS` | `60` |
 | `SONAKIT_CORS_ORIGINS` | `[]`，JSON 数组 |
 
