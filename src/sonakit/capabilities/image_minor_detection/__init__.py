@@ -5,7 +5,10 @@ from .service import validate_runtime
 
 MODULE = CapabilityModule(
     name="image_minor_detection",
-    description="Screen detected faces in a photo for possible minors using local models.",
+    description=(
+        "Screen eligible detected people using face/body age estimates "
+        "and a configured age threshold."
+    ),
     prefix="/image/minors",
     router=router,
     tags=("Image Minor Detection",),

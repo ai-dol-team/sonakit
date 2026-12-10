@@ -6,9 +6,8 @@ import pytest
 from PIL import Image, ImageCms, ImageDraw
 
 from sonakit.capabilities.image_minor_detection import service
-from sonakit.capabilities.image_minor_detection.models import MinorDetectionReason
 from sonakit.capabilities.image_minor_detection.provider import (
-    FaceScan,
+    PersonScan,
 )
 from sonakit.core.errors import (
     CapabilityError,
@@ -126,11 +125,7 @@ def test_decode_time_counts_toward_processing_budget(monkeypatch):
     monkeypatch.setattr(service, "_get_provider", load_model)
     with pytest.raises(CapabilityError) as error:
         service.screen_image(raw)
-    details = error.value.diagnostics
     assert error.value.status_code == 504
-    assert (details["width"], details["height"]) == image.size
-    assert not details["analysis_complete"]
-    assert MinorDetectionReason.TIME_LIMIT in details["reasons"]
 
 
 def test_age_model_input_preserves_16_bit_grayscale_range(monkeypatch):
@@ -143,7 +138,7 @@ def test_age_model_input_preserves_16_bit_grayscale_range(monkeypatch):
             assert rgb.shape == (1, 6, 3)
             np.testing.assert_array_equal(rgb[0, :, 0], [0, 0, 1, 16, 128, 255])
             np.testing.assert_array_equal(rgb[..., 0], rgb[..., 2])
-            return FaceScan([], [])
+            return PersonScan([])
 
     monkeypatch.setattr(service, "_get_provider", Backend)
-    assert service.screen_image(output.getvalue()).decision == "inconclusive"
+    assert service.screen_image(output.getvalue()).has_suspected_minor is False

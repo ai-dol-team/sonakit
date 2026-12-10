@@ -7,8 +7,9 @@ services:
     ports:
       - "62793:62793"
     cpus: ${SONAKIT_CONTAINER_CPUS:-4.0}
-    mem_limit: ${SONAKIT_CONTAINER_MEMORY:-2g}
+    mem_limit: ${SONAKIT_CONTAINER_MEMORY:-16g}
     environment:
       SERVICE_NAME: "sonakit"
       GUNICORN_TIMEOUT: "120"
+      SONAKIT_MINOR_AGE_THRESHOLD: ${SONAKIT_MINOR_AGE_THRESHOLD:-15}
     restart: unless-stopped

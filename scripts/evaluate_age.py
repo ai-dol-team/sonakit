@@ -19,7 +19,6 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from sonakit.capabilities.image_minor_detection.models import (
-    AGE_THRESHOLD,
     AgePolicy,
     MinorDetectionResponse,
 )
@@ -31,7 +30,7 @@ from sonakit.capabilities.image_minor_detection.provider import (
     MODEL_VERSION,
 )
 from sonakit.capabilities.image_minor_detection.service import (
-    MAX_FACES,
+    MAX_PERSONS,
     POLICY_VERSION,
     runtime_policy,
     screen_image,
@@ -48,7 +47,6 @@ Box = tuple[Origin, Origin, Extent, Extent]
 Split = Literal["calibration", "holdout"]
 IOU_THRESHOLD = 0.50
 SIZE_BANDS = ("<32", "32-47", "48-63", "64-95", ">=96")
-RISK_AGE = 18
 
 
 class Person(BaseModel):
@@ -76,28 +74,29 @@ class Outcome:
     elapsed_ms: float
     result: MinorDetectionResponse | None = None
     error: str | None = None
-    error_diagnostics: dict | None = None
 
     @property
-    def decision(self) -> str | None:
-        return self.result.decision if self.result is not None else None
+    def decision(self) -> bool | None:
+        return self.result.has_suspected_minor if self.result is not None else None
 
     @property
     def diagnostics(self) -> dict:
         if self.result is not None:
             return self.result.model_dump(mode="json")
-        return self.error_diagnostics or {}
+        return {}
 
     @property
     def has_minor(self) -> bool:
         return any(
-            person.age is not None and person.age < RISK_AGE for person in self.example.people
+            person.age is not None and person.age < get_settings().minor_age_threshold
+            for person in self.example.people
         )
 
     @property
     def all_adults(self) -> bool:
         return bool(self.example.people) and all(
-            person.age is not None and person.age >= RISK_AGE for person in self.example.people
+            person.age is not None and person.age >= get_settings().minor_age_threshold
+            for person in self.example.people
         )
 
 
@@ -264,7 +263,6 @@ def evaluate_example(
             cluster,
             (time.monotonic() - started) * 1000,
             error=exc.code,
-            error_diagnostics=exc.diagnostics,
         )
     else:
         outcome = Outcome(example, cluster, (time.monotonic() - started) * 1000, result=result)
@@ -284,20 +282,20 @@ def risk_metrics(rows: list[Outcome]) -> dict[str, object]:
     return {
         "images": len(rows),
         "underage_false_pass": rate(
-            (row.cluster, row.decision == "no_minor_detected") for row in rows if row.has_minor
+            (row.cluster, row.decision is False) for row in rows if row.has_minor
         ),
         "adult_false_block": rate(
-            (row.cluster, row.decision == "minor_suspected") for row in rows if row.all_adults
+            (row.cluster, row.decision is True) for row in rows if row.all_adults
         ),
         "adult_not_cleared": rate(
-            (row.cluster, row.decision != "no_minor_detected") for row in rows if row.all_adults
+            (row.cluster, row.decision is not False) for row in rows if row.all_adults
         ),
-        "unable_to_evaluate": rate(
-            (row.cluster, row.decision in {None, "inconclusive"}) for row in rows
+        "request_failure": rate((row.cluster, row.result is None) for row in rows),
+        "zero_evaluated_person": rate(
+            (row.cluster, row.result is not None and row.result.evaluated_person_count == 0)
+            for row in rows
         ),
-        "analysis_complete": rate(
-            (row.cluster, bool(row.diagnostics.get("analysis_complete"))) for row in rows
-        ),
+        "screening_completed": rate((row.cluster, row.result is not None) for row in rows),
         "ground_truth_age_unavailable_images": sum(
             bool(row.example.people) and not (row.has_minor or row.all_adults) for row in rows
         ),
@@ -328,21 +326,23 @@ def detection_metrics(rows: list[Outcome]) -> dict[str, object]:
         lambda: defaultdict(list)
     )
     observations: list[FaceObservation] = []
-    quality_reasons: Counter[str] = Counter()
-    image_reasons: Counter[str] = Counter()
+    skip_reasons: Counter[str] = Counter()
     duplicate_count = unmatched_count = prediction_count = missed_minor_false_pass = 0
     for row in rows:
         visible = [person for person in row.example.people if person.box is not None]
         truth = [person.box for person in visible]
         diagnostics = row.diagnostics
-        faces = diagnostics.get("faces", [])
-        predictions = [tuple(face["box"]) for face in faces]
+        persons = diagnostics.get("persons", [])
+        faces = [person for person in persons if person["face_box"] is not None]
+        predictions = [tuple(face["face_box"]) for face in faces]
         matched, duplicates = match_faces(truth, predictions)
         duplicate_count += duplicates
         unmatched_count += len(predictions) - len(matched) - duplicates
         prediction_count += len(predictions)
         missed_minor = any(
-            person.age is not None and person.age < RISK_AGE and person.box is None
+            person.age is not None
+            and person.age < get_settings().minor_age_threshold
+            and person.box is None
             for person in row.example.people
         )
         for index, box in enumerate(truth):
@@ -361,15 +361,15 @@ def detection_metrics(rows: list[Outcome]) -> dict[str, object]:
                 )
             else:
                 observation = FaceObservation(row.cluster, False)
-                missed_minor |= person.age is not None and person.age < RISK_AGE
+                missed_minor |= (
+                    person.age is not None and person.age < get_settings().minor_age_threshold
+                )
             observations.append(observation)
             by_size[size_band(box)].append(observation)
             for condition, value in person.conditions.items():
                 by_condition[condition][value].append(observation)
-        missed_minor_false_pass += missed_minor and row.decision == "no_minor_detected"
-        image_reasons.update(diagnostics.get("reasons", []))
-        for face in faces:
-            quality_reasons.update(face["reasons"])
+        missed_minor_false_pass += missed_minor and row.decision is False
+        skip_reasons.update(person["skip_reason"] for person in persons if person["skip_reason"])
     overall = face_metrics(observations)
     size_metrics = {band: face_metrics(by_size[band]) for band in SIZE_BANDS}
     return {
@@ -395,8 +395,7 @@ def detection_metrics(rows: list[Outcome]) -> dict[str, object]:
         ),
         "matched_center_error_px_p95": overall["matched_center_error_px_p95"],
         "underage_false_pass_with_unmatched_minor_images": missed_minor_false_pass,
-        "per_face_reasons": dict(quality_reasons),
-        "per_image_reasons": dict(image_reasons),
+        "per_person_skip_reasons": dict(skip_reasons),
     }
 
 
@@ -428,19 +427,19 @@ def evaluation_contract(policy: AgePolicy) -> dict[str, object]:
         "model_manifest_sha256": canonical_sha256(MANIFEST),
         "runtime_policy_version": POLICY_VERSION,
         "runtime_policy_calibrated": False,
-        "screening_age_threshold": AGE_THRESHOLD,
+        "screening_age_threshold": settings.minor_age_threshold,
         "policy": policy.model_dump(),
         "budgets": {
             "max_upload_bytes": settings.max_upload_bytes,
             "max_image_pixels": settings.max_image_pixels,
             "max_image_dimension": settings.max_image_dimension,
-            "max_faces": MAX_FACES,
+            "max_persons": MAX_PERSONS,
             "detection_input_edge": DETECTION_EDGE,
             "detection_stride": DETECTION_STRIDE,
             "max_candidates": DETECTION_TOP_K,
             "processing_timeout_seconds": settings.image_request_timeout_seconds,
         },
-        "metrics": {"risk_age": RISK_AGE, "box_iou_threshold": IOU_THRESHOLD},
+        "metrics": {"risk_age": settings.minor_age_threshold, "box_iou_threshold": IOU_THRESHOLD},
     }
 
 
@@ -461,7 +460,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--split", required=True, choices=("calibration", "holdout"))
-    parser.add_argument("--policy", type=Path, help="JSON overrides to the default AgePolicy")
+    parser.add_argument(
+        "--policy", type=Path, help="Detection-scope JSON; age boundary comes from Settings"
+    )
     parser.add_argument("--expect-policy-sha256", help="Previously recorded policy digest")
     parser.add_argument(
         "--calibration-report",

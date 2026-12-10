@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import threading
 from functools import lru_cache
@@ -24,25 +25,23 @@ from sonakit.media.images import (
 from .models import (
     DEFAULT_POLICY,
     AgePolicy,
-    FaceScreeningResult,
-    MinorDetectionReason,
     MinorDetectionResponse,
-    ScreeningDecision,
+    PersonScreeningResult,
+    SkipReason,
 )
 from .provider import (
     ASSETS,
     MODEL_VERSION,
-    FaceScan,
+    DetectionBudgetExceeded,
     LocalAgeProvider,
-    quality_reasons,
 )
 
 _settings = get_settings()
 _provider: LocalAgeProvider | None = None
 _provider_lock = threading.Lock()
-MAX_FACES = 32
+MAX_PERSONS = 32
 logger = structlog.get_logger(__name__)
-POLICY_VERSION = "yolov8x-mivolo-v2-face-body-screening-v1"
+POLICY_VERSION = "yolov8x-mivolo-v2-person-screening-v2"
 
 _DECODE_SECONDS_PER_MEGAPIXEL = {
     ImageFormat.JPEG: 0.005,
@@ -88,6 +87,7 @@ def screen_image(
     data: bytes | PreparedImage, *, policy: AgePolicy | None = None, deadline: float = math.inf
 ) -> MinorDetectionResponse:
     policy = policy or runtime_policy()
+    age_threshold = _settings.minor_age_threshold
     started = monotonic()
     deadline = min(deadline, started + _settings.image_request_timeout_seconds)
     try:
@@ -102,158 +102,123 @@ def screen_image(
         pixels=decoded.image.width * decoded.image.height,
         duration_ms=round((monotonic() - started) * 1000),
     )
-    rgb = None
-    if monotonic() < deadline:
-        try:
-            rgb_image = (
-                flatten_alpha(decoded.image, "#FFFFFF") if decoded.had_alpha else decoded.image
-            )
-            if rgb_image.mode.startswith("I;16"):
-                # Pillow clips 16-bit grayscale values above 255 in its generic RGB conversion.
-                samples = np.asarray(rgb_image, dtype=np.uint32)
-                rgb_image = Image.fromarray(((samples + 128) // 257).astype(np.uint8))
-            rgb = np.asarray(rgb_image.convert("RGB") if rgb_image.mode != "RGB" else rgb_image)
-        except MemoryError:
-            raise CapabilityError(
-                "age_busy", "Insufficient memory to normalize the photo.", 503
-            ) from None
-    provider = None
-    if monotonic() < deadline:
-        try:
-            provider = _get_provider()
-        except Exception:
-            raise CapabilityError(
-                "age_unavailable", "Local age models are unavailable.", 503
-            ) from None
-    try:
-        scan = FaceScan([], [MinorDetectionReason.TIME_LIMIT])
-        if provider is not None and rgb is not None and monotonic() < deadline:
-            scan_started = monotonic()
-            scan = provider.scan(
-                rgb,
-                max_faces=MAX_FACES,
-                min_score=policy.min_detection_score,
-                deadline=deadline,
-            )
-            logger.info(
-                "screen.stage.completed",
-                stage="face_detection",
-                queue_ms=round(scan.detector_wait_seconds * 1000),
-                duration_ms=round(
-                    max(0.0, monotonic() - scan_started - scan.detector_wait_seconds) * 1000
-                ),
-                candidates=len(scan.faces),
-            )
-        reasons = list(scan.reasons)
+
+    def check_deadline():
         if monotonic() >= deadline:
-            reasons.append(MinorDetectionReason.TIME_LIMIT)
-        faces = []
-        estimate_seconds = 0.0
-        attempted = 0
-        for face in scan.faces:
-            issues = (
-                quality_reasons(rgb, face, policy)
-                if rgb is not None and monotonic() < deadline
-                else []
+            raise TimeoutError("Screening deadline exceeded")
+
+    try:
+        check_deadline()
+        rgb_image = flatten_alpha(decoded.image, "#FFFFFF") if decoded.had_alpha else decoded.image
+        if rgb_image.mode.startswith("I;16"):
+            samples = np.asarray(rgb_image, dtype=np.uint32)
+            rgb_image = Image.fromarray(((samples + 128) // 257).astype(np.uint8))
+        rgb = np.asarray(rgb_image.convert("RGB") if rgb_image.mode != "RGB" else rgb_image)
+        check_deadline()
+    except MemoryError:
+        raise CapabilityError(
+            "age_busy", "Insufficient memory to normalize the photo.", 503
+        ) from None
+    except TimeoutError:
+        raise CapabilityError(
+            "minor_detection_timeout", "Screening exceeded the processing deadline.", 504
+        ) from None
+    try:
+        provider = _get_provider()
+    except Exception:
+        raise CapabilityError("age_unavailable", "Local age models are unavailable.", 503) from None
+    try:
+        check_deadline()
+        scan_started = monotonic()
+        scan = provider.scan(rgb, min_score=policy.min_detection_score, deadline=deadline)
+        check_deadline()
+        logger.info(
+            "screen.stage.completed",
+            stage="person_detection",
+            queue_ms=0,
+            duration_ms=round((monotonic() - scan_started) * 1000),
+            candidates=len(scan.persons),
+        )
+        width, height = decoded.image.size
+        eligible = [person.eligible(width, height, policy) for person in scan.persons]
+        if sum(eligible) > MAX_PERSONS:
+            raise CapabilityError(
+                "resource_busy",
+                "Too many eligible people for one screening.",
+                503,
+                reason="person_budget_exceeded",
+                retry_after=1,
             )
-            age = None
-            if monotonic() >= deadline:
-                reasons.append(MinorDetectionReason.TIME_LIMIT)
-                issues.append(MinorDetectionReason.TIME_LIMIT)
-            elif not issues and provider is not None and rgb is not None:
-                estimate_started = monotonic()
-                attempted += 1
-                try:
-                    age = provider.estimate(rgb, face)
-                    if not math.isfinite(age) or not 0 <= age <= 122:
-                        raise ValueError("Invalid model age estimate.")
-                except Exception:
-                    age = None
-                    reasons.append(MinorDetectionReason.INFERENCE_FAILED)
-                    issues.append(MinorDetectionReason.INFERENCE_FAILED)
-                estimate_seconds += monotonic() - estimate_started
-                if monotonic() >= deadline:
-                    reasons.append(MinorDetectionReason.TIME_LIMIT)
-                    issues.append(MinorDetectionReason.TIME_LIMIT)
-                    age = None
-            faces.append(
-                FaceScreeningResult(
-                    box=face.box,
-                    body_box=face.body_box,
-                    detection_score=face.score,
-                    reasons=issues,
-                    estimated_age=age,
+        persons = []
+        estimate_started = monotonic()
+        for person, participates in zip(scan.persons, eligible, strict=True):
+            check_deadline()
+            estimate = None
+            skip_reason = SkipReason.AREA
+            if participates:
+                estimate = provider.estimate(rgb, person)
+                check_deadline()
+                skip_reason = SkipReason.NO_CROP if estimate is None else None
+                if estimate is not None and (
+                    not math.isfinite(estimate.age) or not 0 <= estimate.age <= 122
+                ):
+                    raise ValueError("Invalid model age estimate")
+            persons.append(
+                PersonScreeningResult(
+                    face_box=person.face_box,
+                    body_box=person.body_box,
+                    face_score=person.face_score,
+                    body_score=person.body_score,
+                    estimated_age=estimate.age if estimate is not None else None,
+                    inference_mode=estimate.mode if estimate is not None else None,
+                    skip_reason=skip_reason,
                 )
             )
+        check_deadline()
+        evaluated = sum(person.estimated_age is not None for person in persons)
         logger.info(
             "screen.stage.completed",
             stage="age_estimation",
             queue_ms=0,
-            duration_ms=round(estimate_seconds * 1000),
-            candidates=len(scan.faces),
-            attempted=attempted,
+            duration_ms=round((monotonic() - estimate_started) * 1000),
+            candidates=len(persons),
+            evaluated=evaluated,
+            skipped=len(persons) - evaluated,
         )
+    except CapabilityError:
+        raise
+    except DetectionBudgetExceeded:
+        raise CapabilityError(
+            "resource_busy",
+            "Too many detected objects for one screening.",
+            503,
+            reason="detection_budget_exceeded",
+            retry_after=1,
+        ) from None
+    except TimeoutError:
+        raise CapabilityError(
+            "minor_detection_timeout", "Screening exceeded the processing deadline.", 504
+        ) from None
     except Exception:
         raise CapabilityError("age_inference_failed", "Local age inference failed.", 503) from None
-    if scan.unassessed_person_count:
-        reasons.append(MinorDetectionReason.UNASSESSED_PERSON)
-    complete = not reasons and all(face.estimated_age is not None for face in faces)
-    if not faces:
-        reasons.append(MinorDetectionReason.NO_ASSESSABLE_FACE)
-    suspected = any(
-        face.estimated_age is not None and face.estimated_age < policy.suspected_below
-        for face in faces
-    )
-    adult = (
-        complete and bool(faces) and all(face.estimated_age >= policy.adult_from for face in faces)
-    )
-    decision = ScreeningDecision.INCONCLUSIVE
-    if suspected:
-        decision = ScreeningDecision.MINOR_SUSPECTED
-    elif adult:
-        decision = ScreeningDecision.NO_MINOR_DETECTED
-    else:
-        reasons.extend(reason for face in faces for reason in face.reasons)
-        if any(
-            face.estimated_age is not None
-            and policy.suspected_below <= face.estimated_age < policy.adult_from
-            for face in faces
-        ):
-            reasons.append(MinorDetectionReason.AGE_UNCERTAIN)
-        if scan.reasons:
-            reasons.append(MinorDetectionReason.PARTIAL_COVERAGE)
-    policy_digest = hashlib.sha256(policy.model_dump_json().encode()).hexdigest()[:12]
-    result = MinorDetectionResponse(
-        decision=decision,
-        width=decoded.image.width,
-        height=decoded.image.height,
-        suspected_below=policy.suspected_below,
-        adult_from=policy.adult_from,
-        face_count=len(faces),
-        unassessed_person_count=scan.unassessed_person_count,
-        analysis_complete=complete,
-        reasons=list(dict.fromkeys(reasons)),
-        faces=faces,
+    policy_digest = hashlib.sha256(
+        json.dumps(
+            {"detection": policy.model_dump(), "age_threshold": age_threshold},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()[:12]
+    return MinorDetectionResponse(
+        has_suspected_minor=any(
+            person.estimated_age is not None and person.estimated_age < age_threshold
+            for person in persons
+        ),
+        width=width,
+        age_threshold=age_threshold,
+        height=height,
+        evaluated_person_count=evaluated,
+        skipped_person_count=len(persons) - evaluated,
+        persons=persons,
         model_version=MODEL_VERSION,
         policy_version=f"{POLICY_VERSION}-{policy_digest}",
     )
-    # Preserve useful suspected evidence even if a later native stage could not finish.
-    if suspected:
-        return result
-    if MinorDetectionReason.TIME_LIMIT in reasons:
-        raise CapabilityError(
-            "minor_detection_timeout",
-            "Screening exceeded the processing deadline.",
-            504,
-            reason=MinorDetectionReason.TIME_LIMIT,
-            diagnostics=result.model_dump(mode="json"),
-        )
-    if MinorDetectionReason.INFERENCE_FAILED in reasons:
-        raise CapabilityError(
-            "age_inference_failed",
-            "Local age inference failed.",
-            503,
-            reason=MinorDetectionReason.INFERENCE_FAILED,
-            diagnostics=result.model_dump(mode="json"),
-        )
-    return result

@@ -10,7 +10,7 @@ from sonakit.core.openapi import IMAGE_ERROR_RESPONSES, ErrorResponse
 from sonakit.core.resources import get_scheduler, request_deadline, run_until_disconnect, run_work
 from sonakit.media.images import AGE_PHOTO_FORMATS, prepare_image
 
-from .models import MinorDetectionErrorResponse, MinorDetectionResponse
+from .models import MinorDetectionResponse
 from .remote import fetch_image, validate_url
 from .service import screen_image, screening_duration_hint
 from .sources import RAW_MEDIA_TYPES, Base64Source, URLSource, read_source
@@ -30,20 +30,21 @@ router = APIRouter()
         "The URL must respond directly without a redirect. "
         "The format is detected from the file contents. Export a Live Photo key photo "
         "or convert ProRAW/DNG and unsupported encodings to JPEG. Resize photos above "
-        "40 megapixels with default settings. Coverage is detected_faces_and_persons. "
-        "Returns decision=minor_suspected when any trusted face meets the suspected threshold, "
-        "decision=no_minor_detected when all detected people have sufficient adult evidence, "
-        "or decision=inconclusive when no face is assessable or evidence is incomplete. "
-        "All completed screenings return HTTP 200. Detection and age thresholds are deployed "
-        "as one versioned policy. Timeouts, overload and inference failures use error responses. "
-        "Estimated ages are diagnostic regression values under an uncalibrated policy."
+        "40 megapixels with default settings. YOLO detects faces and people; associated "
+        "detections represent one person. Faces covering at least 1.5% or bodies covering "
+        "at least 10% of the oriented image participate. MiVOLO uses face/body, face-only "
+        "or body-only input. Returns has_suspected_minor=true when any evaluated person's "
+        "unrounded estimate is below the deployed age_threshold (code default: 18). "
+        "False means no suspected minor among evaluated "
+        "people, including zero evaluated people; it does not certify actual age. "
+        "Skipped detections include an explicit reason. Completed screenings return 200; "
+        "input, resource, inference and timeout failures return error responses."
     ),
     responses={
         **IMAGE_ERROR_RESPONSES,
         200: {
             "description": (
-                "Screening decision and face diagnostics. A suspected minor takes precedence "
-                "when scheduled work stops before completion."
+                "Boolean screening result with evaluated and skipped person diagnostics."
             ),
         },
         400: {
@@ -58,11 +59,11 @@ router = APIRouter()
         415: {"model": ErrorResponse, "description": "Unsupported photo format or encoding."},
         502: {"model": ErrorResponse, "description": "Could not download a remote image."},
         422: {
-            "model": MinorDetectionErrorResponse,
+            "model": ErrorResponse,
             "description": "Required source fields or input parameters are invalid.",
         },
         503: {
-            "model": MinorDetectionErrorResponse,
+            "model": ErrorResponse,
             "description": "A resource, coverage or inference limit prevented a decision.",
             "headers": {
                 "Retry-After": {
@@ -72,7 +73,7 @@ router = APIRouter()
             },
         },
         504: {
-            "model": MinorDetectionErrorResponse,
+            "model": ErrorResponse,
             "description": "The remote download or screening deadline expired.",
         },
     },

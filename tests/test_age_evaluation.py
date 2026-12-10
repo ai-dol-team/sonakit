@@ -23,20 +23,26 @@ def example(evaluator, image, split, people, **groups):
     return evaluator.Example(image=image, split=split, people=people, groups=groups)
 
 
-def response(suspected, boxes=(), *, complete=True):
+def response(suspected, boxes=(), *, evaluated=True):
     return MinorDetectionResponse(
         width=400,
         height=300,
-        decision="minor_suspected" if suspected else "no_minor_detected",
-        suspected_below=18,
-        adult_from=18,
-        face_count=len(boxes),
-        analysis_complete=complete,
-        reasons=[],
+        has_suspected_minor=suspected,
+        age_threshold=18,
+        evaluated_person_count=len(boxes) if evaluated else 0,
+        skipped_person_count=0 if evaluated else len(boxes),
         model_version="model",
         policy_version="policy",
-        faces=[
-            {"box": box, "detection_score": 0.91, "estimated_age": 20, "reasons": []}
+        persons=[
+            {
+                "face_box": box,
+                "body_box": None,
+                "face_score": 0.91,
+                "body_score": None,
+                "estimated_age": 20 if evaluated else None,
+                "inference_mode": "face_only" if evaluated else None,
+                "skip_reason": None if evaluated else "no_usable_crop",
+            }
             for box in boxes
         ],
     )
@@ -130,11 +136,11 @@ def test_report_includes_missed_minors_and_keeps_errors_in_denominator(evaluator
     assert overall["underage_false_pass"]["identity_components"] == 1
     assert overall["adult_false_block"]["fraction"] == 0.5
     assert overall["adult_not_cleared"]["fraction"] == 1
-    assert overall["unable_to_evaluate"]["fraction"] == 0.4
-    assert overall["analysis_complete"]["fraction"] == 0.6
+    assert overall["request_failure"]["fraction"] == 0.4
+    assert overall["screening_completed"]["fraction"] == 0.6
     assert overall["ground_truth_age_unavailable_images"] == 1
     assert overall["errors"] == {"invalid_image": 1, "age_inference_failed": 1}
-    assert report["groups"]["device"]["ios"]["unable_to_evaluate"]["fraction"] == 0.5
+    assert report["groups"]["device"]["ios"]["request_failure"]["fraction"] == 0.5
     assert report["local_processing_ms_p95"] == 200
 
     detection = report["detection"]
@@ -161,11 +167,7 @@ def test_evaluation_reports_condition_specific_recall_and_unestimated_faces(eval
             example(evaluator, "dim.jpg", "holdout", [dim]),
             0,
             130,
-            error="age_inference_failed",
-            error_diagnostics={
-                "analysis_complete": True,
-                "faces": [{"box": BOX, "reasons": ["poor_lighting"], "estimated_age": None}],
-            },
+            result=response(False, (BOX,), evaluated=False),
         ),
         evaluator.Outcome(
             example(evaluator, "occluded.jpg", "holdout", [hidden]),
@@ -216,11 +218,23 @@ def test_holdout_checks_dataset_and_evaluation_contract(tmp_path, evaluator):
         evaluator.verify_calibration_report(report, "dataset", "changed")
 
 
-def test_inconclusive_is_counted_as_business_uncertainty(evaluator):
+def test_zero_evaluated_is_reported_separately_from_http_errors(evaluator):
     image = example(evaluator, "adult.jpg", "holdout", [person("adult", 30)])
-    result = response(False, (BOX,)).model_copy(update={"decision": "inconclusive"})
+    result = response(False, (BOX,), evaluated=False)
     metrics = evaluator.risk_metrics([evaluator.Outcome(image, 0, 10, result=result)])
-    assert metrics["unable_to_evaluate"]["events"] == 1
+    assert metrics["zero_evaluated_person"]["events"] == 1
+    assert metrics["request_failure"]["events"] == 0
     assert metrics["adult_false_block"]["events"] == 0
-    assert metrics["adult_not_cleared"]["events"] == 1
+    assert metrics["adult_not_cleared"]["events"] == 0
+    assert metrics["screening_completed"]["events"] == 1
     assert metrics["errors"] == {}
+
+
+def test_evaluation_uses_the_deployed_age_boundary(evaluator, monkeypatch):
+    monkeypatch.setattr(evaluator.get_settings(), "minor_age_threshold", 15)
+    older = example(evaluator, "older.jpg", "holdout", [person("older", 17)])
+    younger = example(evaluator, "younger.jpg", "holdout", [person("younger", 14)])
+    assert not evaluator.Outcome(older, 0, 1).has_minor
+    assert evaluator.Outcome(younger, 1, 1).has_minor
+    contract = evaluator.evaluation_contract(evaluator.AgePolicy())
+    assert contract["screening_age_threshold"] == contract["metrics"]["risk_age"] == 15

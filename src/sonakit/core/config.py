@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     nudity_model_path: str | None = Field(default=None, min_length=1)
     image_request_timeout_seconds: float = Field(default=45.0, ge=0.1, le=240)
     age_model_dir: str | None = Field(default=None, min_length=1)
+    minor_age_threshold: int = Field(default=18, ge=1, le=122)
     minor_detection_policy_path: str | None = Field(default=None, min_length=1)
     video_thumbnail_max_source_bytes: int = Field(default=256 * 1024 * 1024, ge=1)
     video_thumbnail_max_duration_seconds: int = Field(default=1_800, ge=1, le=86_400)

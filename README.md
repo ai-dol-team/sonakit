@@ -8,7 +8,7 @@ SonaKit 是一个通用能力服务平台。项目采用 API First 和单点能�
 - JPEG、PNG、WebP 图片压缩
 - JPEG、PNG、WebP 格式转换
 - 本地裸露部位检测与指定区域黑色遮挡
-- 本地多人脸年龄估计与未成年人风险三态检测
+- 本地人物年龄估计与疑似未成年人检测
 - 二维码生成与识别
 - 远程视频 JPEG 封面抽帧
 
@@ -256,140 +256,110 @@ docker run --rm -p 62793:62793 \
 
 ## 图片疑似未成年人检测
 
-`POST /api/v1/image/minors/detect` 接收一张照片，并返回对检出人脸的未成年人筛查结果。
-能力发现标识为 `image_minor_detection`，OpenAPI 操作为 `detect_suspected_minors_in_image`。
-固定使用 **YOLOv8x person/face + 官方 MiVOLO v2**，在本机进行 CPU FP32 人脸与人体联合推理。
-按文件实际内容识别 **JPEG、PNG、静态 WebP、静态 HEIC/HEIF**，可直接上传手机相册原图。
-HEIC/HEIF 支持本镜像的 libheif/HEVC 解码器能打开的单张主图。其它图片接口的输入和输出格式见各自契约。
+`POST /api/v1/image/minors/detect` 使用固定 YOLOv8x person/face 和官方 MiVOLO v2，
+对照片中的有效人物进行年龄筛查。能力标识为 `image_minor_detection`。
+输入支持静态 JPEG、PNG、WebP 和支持的 HEIC/HEIF 主图，格式按实际字节识别。
 
-| 请求 Content-Type | 请求体 |
+| Content-Type | 请求体 |
 | --- | --- |
-| `multipart/form-data` | 一个名为 `file` 的二进制部件，可省略文件名 |
-| `application/octet-stream`、`image/jpeg`、`image/png`、`image/webp`、`image/heic`、`image/heif` | 图片原始字节 |
-| `application/json` | `{"source":{"type":"base64","data":"..."}}`，其中 `data` 为标准带填充的 Base64 |
+| `multipart/form-data` | 一个名为 `file` 的二进制部件 |
+| `application/octet-stream` 或支持的图片媒体类型 | 图片原始字节 |
+| `application/json` | `{"source":{"type":"base64","data":"..."}}` |
 | `application/json` | `{"source":{"type":"url","url":"https://example.org/photo.jpg"}}` |
 
-四种来源共用图片字节、像素和边长上限。Base64 的 20 MiB 图片使用最多 27,962,028 字节
-的编码数据，JSON 额外有 4 KiB 开销预算。请求使用未压缩的 HTTP 请求体。
-URL 可指向任意符合网络边界的公网域名或公网 IP。下载使用直连 HTTPS 443，并校验证书、
-主机名及实际连接地址。服务拒绝非公网地址、重定向、带凭证的 URL 及 HTTP 内容编码，
-下载禁用 Cookie 和环境代理。签名 URL 的路径和查询编码会保留。
-部署可通过出站网络策略进一步隔离内部路由。日志省略完整 URL、签名参数和图片字节。
+URL 必须直连公网 HTTPS 443，并通过证书和实际连接地址检查；拒绝重定向、私网地址、
+带凭证 URL 及 HTTP 内容编码。图片默认最多 20 MiB、4000 万像素、单边 16384px。
+同一字节内容的四种输入使用同一条解码和推理链路。方向、ICC、透明通道及手机图片
+主图规范化沿用共享图片处理流程。
+
+### 年龄配置与判定
+
+年龄界线只在 [`Settings.minor_age_threshold`](src/sonakit/core/config.py) 配置，
+代码默认 **18**，通过环境变量 `SONAKIT_MINOR_AGE_THRESHOLD` 覆盖，允许 1–122 的整数。
+本仓库 `docker-compose.yml` 的部署配置为 **15**，容器默认资源为 4 CPU、16 GiB。
+环境变量在进程启动时读取，修改后重启服务生效；请求体不接受年龄阈值覆盖。
 
 ```bash
-curl --fail-with-body -X POST http://localhost:62793/api/v1/image/minors/detect \
-  -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
-  -F 'file=@source.HEIC'
+docker compose up --build
+# 使用同一镜像显式配置业务年龄界线：
+docker run --rm -p 62793:62793 --cpus=4 --memory=16g --memory-swap=16g \
+  -e SONAKIT_MINOR_AGE_THRESHOLD=15 sonakit:local
 ```
 
-| 输入场景 | 接口行为 |
-| --- | --- |
-| HEIC 人像或带 HDR 增益图的照片 | 使用主图，跳过独立辅助图、深度图和缩略图。主图内的透明通道与白底合成 |
-| Live Photo | 上传导出的关键静态照片。配对 MOV 返回 `415` |
-| 动画、HEIF 序列或有多张独立照片的 HEIF | 返回 `400 / invalid_image`，请导出其中一张静态照片 |
-| ProRAW/DNG 或不支持的 HEIF 编码 | 返回 `415 / unsupported_image_format`，请导出 JPEG |
-| 损坏图像 | 返回 `400 / invalid_image`，请重新导出文件 |
-| 默认超过 20 MiB、40 MP 或单边 16,384 px | 返回 `413 / image_too_large`，请缩小分辨率或文件大小后上传。48 MP 原图适用此限制 |
+完成筛查返回 HTTP 200，唯一整图结论字段为 `has_suspected_minor`：
 
-图片会规范化为模型使用的 8 位 sRGB。HEIF 采用容器的旋转与镜像变换，JPEG 等格式
-采用 EXIF 方向。嵌入的 ICC 经 LittleCMS 转换。受支持的 NCLX 色域和传递曲线转换到
-sRGB，PQ/HLG 主图使用固定 SDR 参考白与高光压缩。带 Apple HDR 增益图的照片直接使用其
-主图。HEIF 解码器固定为 `pillow-heif 1.9.0 / libheif 1.23.7`，单线程离线解码。
-
-响应示例（数值为说明用途）：
+- 任一实际评估人物的**原始估龄小于生效阈值**，返回 `true`。
+- 其余情况返回 `false`，包含零有效人物的情况。
+- 比较发生在年龄四舍五入之前。例如阈值 15 时，14.999 命中，15.000 不命中。
+- `false` 表示本次有效目标中未检出疑似未成年人，不能解释为确认所有人物的真实年龄。
 
 ```json
 {
-  "width": 640,
-  "height": 480,
-  "decision": "no_minor_detected",
-  "age_threshold": 18,
-  "suspected_below": 18,
-  "adult_from": 18,
-  "face_count": 1,
-  "unassessed_person_count": 0,
-  "analysis_complete": true,
-  "coverage": "detected_faces_and_persons",
-  "inference_mode": "face_body",
-  "reasons": [],
-  "faces": [
+  "has_suspected_minor": false,
+  "age_threshold": 15,
+  "width": 800,
+  "height": 600,
+  "evaluated_person_count": 1,
+  "skipped_person_count": 0,
+  "persons": [
     {
-      "box": [120, 80, 100, 130],
-      "detection_score": 0.94,
-      "reasons": [],
-      "estimated_age": 19.6
+      "face_box": [100, 80, 100, 120],
+      "body_box": [30, 40, 350, 550],
+      "face_score": 0.95,
+      "body_score": 0.97,
+      "estimated_age": 19.6,
+      "inference_mode": "face_body",
+      "skip_reason": null
     }
   ],
   "model_version": "yolov8x-onnx-rect-person-face-b3d071a+mivolo-v2-e8bdd8a-face-body-fp32",
-  "policy_version": "yolov8x-mivolo-v2-face-body-screening-v1-<policy-digest>",
-  "policy_calibrated": false
+  "policy_version": "yolov8x-mivolo-v2-person-screening-v2-<configuration-digest>"
 }
 ```
 
-### 结果与决策边界
+坐标均为方向校正后原图的 `[x,y,width,height]`。关联的人脸与人体只返回一个人物。
+`evaluated_person_count` 统计真正取得估龄的人物，`skipped_person_count` 统计跳过的人物；
+两者之和等于 `persons` 长度。零评估通过计数明确表达，不再作为第三种业务状态。
+人脸、人体检测分数仅表示目标检测分数，不作为年龄概率。
 
-完成筛查的图片返回 HTTP 200，`decision` 是整图筛查结论。
+### 目标范围与输入模态
 
-| `decision` | 判定规则 |
+检测输入长边缩放至 640、短边按步长 32 最小填充，默认检测分数 0.4、按类别 NMS IoU 0.7。
+使用官方 `assign_faces` 做一对一关联，再按旧镜像目标范围决定是否参与判定：
+
+| 对象 | 面积占方向校正后整图的比例 |
 | --- | --- |
-| `minor_suspected` | 至少一张可信人脸估龄低于 `suspected_below`，已取得的疑似证据优先 |
-| `no_minor_detected` | 至少一张可信人脸，检出的人体均有可评估人脸，扫描与估龄完成，所有估龄均达到 `adult_from` |
-| `inconclusive` | 无可评估人脸、可信人脸质量不足、估龄落入灰区或已知扫描覆盖不足，且没有疑似命中 |
+| 人脸 | 至少 1.5% |
+| 人体 | 至少 10% |
 
-`inconclusive` 的原因通过 `reasons` 及各脸的 `reasons` 返回。调用方可请求更合适的照片或转复核。
-输入错误使用 400/413/415/422，取源失败使用 502，推理故障或资源不足使用 503，超时使用 504。
-错误体包含 `code`、`detail` 和 `request_id`，已有筛查诊断时附带 `diagnostics`。
+同一人物任一对象达到门槛即可参与。过滤不提前删除检测框，全部原始框仍参与关联及人体
+遮挡处理；小脸可以作为符合人体面积门槛的人物的联合输入。纯小目标人物跳过，
+`skip_reason=below_area_threshold`。目标范围可通过启动时固定的
+`SONAKIT_MINOR_DETECTION_POLICY_PATH` JSON 配置，只包含
+`min_detection_score`、`min_face_area_ratio`、`min_person_area_ratio`。
+年龄界线独立来自 `Settings`，与目标范围共同进入响应的策略摘要。
 
-`face_count` 统计检出并经去重的人脸，`unassessed_person_count` 记录没有关联人脸的人体。关联人脸质量不足时，具体原因记录在该人脸中。`analysis_complete` 表示检测和检出人物估龄是否全部完成。年龄灰区可以在
-`analysis_complete=true` 时产生 `inconclusive`。无可信人脸时也返回 `inconclusive`。
-`box` 是方向校正后的原图 `[x,y,width,height]` 像素坐标。
-`estimated_age` 保存模型的有限回归输出，未能估龄时为 `null`。
+可用人脸和人体联合估龄；缺少人体时使用官方缺失人体输入；缺少人脸时使用官方缺失人脸
+输入进行人体估龄。`inference_mode` 如实记录 `face_body`、`face_only` 或 `body_only`。
+人体裁剪按官方规则屏蔽脸部及其他人物；短边小于 50px 或屏蔽后剩余非零比例小于 0.4
+时，该人体裁剪不可用。人脸与人体输入均不可用时跳过，`skip_reason=no_usable_crop`。
+跳过人物的 `estimated_age` 和 `inference_mode` 均为 `null`。
 
-成年界线为 18 岁。`suspected_below` 与 `adult_from` 可独立校准，二者之间的年龄区间返回
-`inconclusive`。初始基线的两项均为 18，响应标记 `policy_calibrated=false`。
-现有生产图片没有真实年龄标签，因此这组默认值保留未校准状态。带拍摄时年龄标签的数据评测
-会同时统计整图漏放、成年人误报和无法评估率，再在独立测试集验证选定策略。
+不添加人脸清晰度、曝光、眼鼻几何或倾斜角硬门槛；没有关联人脸的人体可独立估龄。
+不使用年龄灰区、双年龄阈值、检测器回退或兼容字段。
 
-通过 `SONAKIT_MINOR_DETECTION_POLICY_PATH` 指向部署时固定的 AgePolicy JSON 文件。
-服务启动时验证并加载一次，策略内容的 SHA-256 摘要进入每次响应的 `policy_version`。
-年龄阈值、候选分数、最小人脸尺寸与清晰度等实际部署参数与评测参数使用同一模型。
-校准和独立评测命令见 [标注评测流程](docs/age-evaluation.md)。
+### 工程错误与资源控制
 
-### 检测与估龄
+图片、裸露检测、视频和年龄推理共用有界资源调度器。模型加载一次并预热；
+ONNX Runtime、PyTorch 及 OpenCV 的原生线程受控，生产 Gunicorn 使用一个 worker。
+一次筛查最多关联 256 个检测对象、估龄 32 个符合范围的人物。
+预算超限返回 `503/resource_busy`，不截断后返回 `false`。
 
-- 使用官方固定版本的 YOLOv8x person/face 权重，同时检测人体与人脸。
-  默认置信度 0.4、按类别 NMS IoU 0.7，按官方单图矩形预处理：长边缩放至 640，
-  短边按步长 32 做最小填充。ONNX 支持动态空间尺寸。
-  完整照片作为一次检测输入，最多保留 256 个对象、评估 32 张人脸。
-- 构建阶段通过固定版本的 PyTorch、Ultralytics 和 ONNX 导出检测模型。
-  源权重和去除时间戳后的 ONNX 产物均校验 SHA-256。服务运行时使用 ONNX Runtime CPU，
-  导出工具属于独立依赖组。导出过程在独立进程执行。
-- 使用 MiVOLO 官方 `assign_faces` 完成人脸与人体的一对一关联。
-  MiVOLO v2 同时接收真实人脸裁剪与对应人体裁剪，人体裁剪按官方规则屏蔽其他人物和脸部。
-  无配对人体或人体裁剪不可用时，由同一 MiVOLO 双路模型使用官方缺失模态输入。
-- 人脸最低短边为 32px，并检查裁剪区域的清晰度与曝光。眼鼻几何、双眼距离、
-  倾斜角和整图固定面积占比不作为准入条件。各门槛均属于可校准策略。
-- 检出的人体若没有可评估的人脸，整图记录 `person_without_assessable_face`，
-  在缺少疑似命中时返回 `inconclusive`。小目标的漏检与误检由带真实年龄标签的整图评测统计。
+非法输入返回 400/413/415/422，远端获取失败返回 502，过载或模型故障返回 503，
+处理超时返回 504，入站读取超时返回 408。模型故障、无效年龄输出和超时均不包装成
+业务 `false` 或带部分人物结果的成功响应。临时过载附带 `Retry-After`。
 
-`coverage=detected_faces_and_persons` 表示结果覆盖本次检测到的人脸和人体。
-`body_box` 记录人脸配对人体的原图坐标，空值表示没有配对人体。
-`analysis_complete` 要求检测与全部可信人物评估均完成。已取得的疑似证据优先返回。
-该服务输出疑似筛查结论，响应中的模型版本、策略版本和未校准标记帮助调用方追踪实际配置。
-
-### 固定依赖、离线准备与部署
-
-使用 Python 3.11（依赖支持范围 3.11–3.12），核心版本按官方要求固定：
-`torch==2.5.1`、`torchvision==0.20.1`、`timm==0.8.13.dev0`、
-`transformers==4.51.0`、`accelerate==1.8.1`；全部依赖记录于 `uv.lock`。
-Linux 使用 PyTorch 官方 CPU wheel 索引，避免默认安装 CUDA 运行库。
-
-官方推理所需源文件按固定 revision 原样保存在 `vendor/mivolo-runtime`，
-通过独立的本地源码包正常安装。包元数据由本项目维护，上游实现文件不修改。
-YOLO 导出依赖固定在 `model-export` 依赖组，运行时以 ONNX Runtime 执行检测。
-HF 模型类通过静态 import 使用，不调用 `AutoModel` 或 `trust_remote_code=True`。
-模型配置、处理器配置、Safetensors 权重与源码均校验固定 SHA-256；权重加载时强制
-`local_files_only=True`、`use_safetensors=True`，任何缺失/多余/不匹配的参数都会使启动失败。
+### 离线准备与验证
 
 ```bash
 uv sync --python 3.11 --frozen --all-groups
@@ -398,79 +368,20 @@ uv run python scripts/download_age_models.py
 uv run --group model-export python scripts/export_minor_detector.py \
   --directory src/sonakit/capabilities/image_minor_detection/assets \
   --manifest src/sonakit/capabilities/image_minor_detection/assets/manifest.json
-uv run uvicorn sonakit.app:app --host 0.0.0.0 --port 62793
+SONAKIT_MINOR_AGE_THRESHOLD=15 uv run uvicorn sonakit.app:app --host 0.0.0.0 --port 62793
 ```
 
-MiVOLO v2 权重 revision 为 `e8bdd8aec21ae468cbfe73b41f52550105ad8fbf`，
-MiVOLO 代码 revision 为 `37475e3f8818b5f22448003feec3e64b01bfb188`。
-MiVOLO 权重和配置约 115.1 MB，YOLO 源权重约 136.7 MB，构建时生成约 272.7 MB 的 ONNX。
-下载产物在校验后原子替换，运行时包仅包含 ONNX 和 MiVOLO 所需文件。
-模型二进制不提交 Git，Docker 模型阶段会准备并打包；重启容器不需要联网。
-代码在 Git 中固定，准备阶段和运行时均验证其完整性。
+Docker 自动下载并核验固定源权重，在断网构建步骤导出动态 ONNX 并校验固定摘要。
+构建完成后删除 `.pt` 源权重和导出工具依赖；运行时只有 ONNX Runtime 检测路径，
+MiVOLO 使用固定源码、官方处理器和本地 Safetensors，不执行远程动态代码或模型下载。
+二进制不提交 Git。模型、处理器及源码的大小、SHA-256 与来源由
+[固定清单](src/sonakit/capabilities/image_minor_detection/assets/manifest.json) 记录。
+权重与代码的许可和归属见 [模型说明](src/sonakit/capabilities/image_minor_detection/assets/README.md)。
 
-```bash
-docker build -t sonakit:local .
-docker run --rm -p 62793:62793 sonakit:local
-```
-
-Docker 镜像设置 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1` 和禁用 HF telemetry。
-所有人脸检测、质量检查和年龄估计在本地执行，不把图片发送到第三方或云端 API。
-年龄接口通过共享 I/O 预算接收数据。multipart 请求在内存中流式读取一个 `file`
-部件。文件最多 20 MiB，额外 multipart 开销最多 64 KiB，单个 part 的原始头部最多
-8 KiB。上传受请求总时限和读空闲保护约束，超时返回 `408` 并释放资源。
-推理过程中不把图片、裁剪或年龄写入应用日志或持久化文件。
-如需挂载同一组固定权重，可设置 `SONAKIT_AGE_MODEL_DIR=/models/age`；目录内仍必须通过
-相同清单校验。每个 worker 加载一套模型并预热。
-
-上传完成后先探测图片尺寸，再按压缩字节数、像素、位深与透明通道申请内存。
-普通图片、年龄检测、裸露检测和视频抽帧使用共享调度器。上传和下载占用 I/O 预算，
-解码及推理占用计算与内存预算。容器通过 CPU 和内存配额确定单副本容量，Gunicorn
-固定单 worker。资源读数失效时采用串行计算和有界的内存预算。
-
-图片入口使用 `SONAKIT_IMAGE_REQUEST_TIMEOUT_SECONDS` 建立绝对截止时间，覆盖上传、
-取源、排队、探测与处理。队列或当前资源不足时返回 `503 / resource_busy`，`reason`
-标识拒绝原因。临时过载附带 `Retry-After`。已开始的原生工作结束后释放额度。
-普通图片和二维码处理中，原生调用返回时已超过时限会得到 `504 / image_processing_timeout`。
-入站空闲或读取超时返回 `408 / upload_timeout`。筛查超时保留已取得的疑似证据，否则
-返回 `504 / minor_detection_timeout`。URL 取源超时返回 `504 / image_url_timeout`，重定向或
-远端响应错误返回 `502 / image_url_fetch_failed`，下载字节超限返回 `413`。
-
-### 许可与验证范围
-
-历史手机样本和混合负载数据见 [本地验证记录](docs/image-age-validation.md)；其中旧检测器的数据不代表当前 YOLO 版本。
-实岁标签、身份隔离、质量门槛校准和独立验收见 [标注评测流程](docs/age-evaluation.md)。
-跨能力动态并发的实现和容器复测见 [共享资源调度设计](docs/resource-scheduler-design.md)。
-
-YOLO 检测权重按 AGPL-3.0 记录，MiVOLO 仓库代码使用 Apache-2.0。锁定版本的 MiVOLO v2 权重按
-**CC-BY-NC-4.0** 记录，商用前应确认该版本权重的授权。 [锁定版本与许可](src/sonakit/capabilities/image_minor_detection/assets/README.md)
-保留作者归属和许可证，详见
-[`image_minor_detection/assets/README.md`](src/sonakit/capabilities/image_minor_detection/assets/README.md) 与
-[`vendor/mivolo-runtime/README.md`](vendor/mivolo-runtime/README.md)。
-
-`uv run pytest tests/test_image_minor_detection.py tests/test_age_model_download.py` 包括契约/逻辑测试、
-官方预处理数值验证、源码完整性与下载校验，以及真实模型的断网冒烟测试。
-未准备真实权重时，真实模型测试会明确跳过；发布前必须准备并确认该测试实际执行。
-NASA 公共领域示例仅验证检测和真实模型链路，不验证真实年龄或未成年人准确率。
-
-完整 Docker 黑盒测试使用镜像内的真实模型与生产 Gunicorn 启动方式，容器禁用外网、
-根文件系统只读，仅 `/tmp` 使用内存文件系统；测试脚本与示例图只读挂载。
-
-```bash
-docker build -t sonakit:mivolo-v2 .
-docker run --rm --network none --read-only \
-  --tmpfs /tmp:rw,nosuid,noexec,size=128m \
-  --mount type=bind,src="$(pwd)/scripts/test_age_docker.py",dst=/test_age_docker.py,readonly \
-  --mount type=bind,src="$(pwd)/tests/fixtures/age/astronaut.png",dst=/astronaut.png,readonly \
-  sonakit:mivolo-v2 python /test_age_docker.py --fixture /astronaut.png
-docker run --rm --network none --read-only \
-  --tmpfs /tmp:rw,nosuid,noexec,size=128m \
-  --mount type=bind,src="$(pwd)/scripts/test_docker_regression.py",dst=/test_docker_regression.py,readonly \
-  sonakit:mivolo-v2 python /test_docker_regression.py --start-server
-```
-
-尚未完成业务年龄数据集评测，未验证未成年人整图漏放率、成年人误拦截率、不同人群偏差和
-生产机器上的 P95 延迟。上线前应按身份划分独立测试集，重点评估 13–17 岁、18–25 岁、
-多人图、小脸和不同拍摄条件，并连同无法评估率、覆盖率和置信区间报告结果。
+评测使用 [标注评测流程](docs/age-evaluation.md)，人物真实年龄标签与独立身份分区用于
+衡量整图误报、漏检及零评估情况。未经人工核验的疑似素材不能被直接判定为正确命中或误报。
+历史三态 18 岁版本的结果见 [历史验证记录](docs/yolo-minor-screening-validation.md)，
+该记录不代表本次两态、可配置阈值实现的验收。本次开发按要求暂不运行最终测试或重新部署。
 
 ## 二维码生成
 

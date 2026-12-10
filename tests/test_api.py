@@ -198,14 +198,12 @@ def test_minor_detection_has_one_public_route(client: TestClient) -> None:
     schemas = spec["components"]["schemas"]
     assert {"AgeDetectionResponse", "MinorScreeningResponse"}.isdisjoint(schemas)
     model = schemas["MinorDetectionResponse"]
-    assert "decision" in model["required"]
-    assert "has_suspected_minor" not in model["properties"]
-    assert schemas["ScreeningDecision"]["enum"] == [
-        "minor_suspected",
-        "no_minor_detected",
-        "inconclusive",
-    ]
-    assert {"minor_suspected", "status"}.isdisjoint(model["properties"])
+    assert "has_suspected_minor" in model["required"]
+    assert model["properties"]["has_suspected_minor"]["type"] == "boolean"
+    assert {"decision", "status", "inconclusive", "suspected_below", "adult_from"}.isdisjoint(
+        model["properties"]
+    )
+    assert "ScreeningDecision" not in schemas
     for legacy_path in ("/api/v1/image/age/detect", "/api/v1/image/minor/screen"):
         assert legacy_path not in paths
         legacy = client.post(

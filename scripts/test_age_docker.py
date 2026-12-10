@@ -123,30 +123,38 @@ def server(*, log=None, **overrides):
             process.wait(timeout=5)
 
 
-def validate_success(reply, dimensions, *, expected_faces=None):
+def validate_success(reply, dimensions, *, expected_people=None):
     code, data, headers = reply
     assert code == 200, (code, data)
     assert headers["X-Request-ID"] == REQUEST_ID
-    assert data["decision"] in {"minor_suspected", "no_minor_detected", "inconclusive"}
+    assert type(data["has_suspected_minor"]) is bool
     assert (data["width"], data["height"]) == dimensions
-    assert data["age_threshold"] == 18
-    assert data["coverage"] == "detected_faces_and_persons"
-    assert data["inference_mode"] == "face_body"
-    assert data["policy_calibrated"] is False
-    assert "mivolo-v2-e8bdd8a" in data["model_version"]
-    assert "yolov8x-onnx" in data["model_version"]
-    assert "mivolo-v2-face-body" in data["policy_version"]
-    assert data["face_count"] == len(data["faces"])
-    if expected_faces is not None:
-        assert data["face_count"] == expected_faces, data
-    for face in data["faces"]:
-        x, y, width, height = face["box"]
-        assert 0 <= x < data["width"] and 0 <= y < data["height"]
-        assert width > 0 and height > 0
-        assert x + width <= data["width"] and y + height <= data["height"]
-        assert 0 <= face["detection_score"] <= 1
-        assert set(face) == {"box", "body_box", "detection_score", "reasons", "estimated_age"}
-        assert face["estimated_age"] is None or 0 <= face["estimated_age"] <= 122
+    assert data["age_threshold"] == int(os.environ.get("SONAKIT_MINOR_AGE_THRESHOLD", "18"))
+    assert "mivolo-v2-e8bdd8a" in data["model_version"] and "yolov8x-onnx" in data["model_version"]
+    assert "person-screening-v2" in data["policy_version"]
+    people = data["persons"]
+    evaluated = [p for p in people if p["estimated_age"] is not None]
+    assert data["evaluated_person_count"] == len(evaluated)
+    assert data["skipped_person_count"] == len(people) - len(evaluated)
+    if expected_people is not None:
+        assert len(people) == expected_people, data
+    for person in people:
+        assert person["face_box"] is not None or person["body_box"] is not None
+        for name in ("face_box", "body_box"):
+            box = person[name]
+            if box is not None:
+                x, y, width, height = box
+                assert 0 <= x < x + width <= data["width"] and 0 <= y < y + height <= data["height"]
+        if person["estimated_age"] is None:
+            assert person["skip_reason"] in {"below_area_threshold", "no_usable_crop"}
+            assert person["inference_mode"] is None
+        else:
+            assert 0 <= person["estimated_age"] <= 122 and person["skip_reason"] is None
+            assert person["inference_mode"] in {"face_body", "face_only", "body_only"}
+    assert data["has_suspected_minor"] == any(
+        p["estimated_age"] < data["age_threshold"] for p in evaluated
+    )
+    assert "decision" not in data
     return data
 
 
@@ -177,34 +185,32 @@ def run(fixture: Path):
         for image_format in ("PNG", "JPEG", "WEBP"):
             for name, image, expected in (("single", photo, 1), ("group", group, 2)):
                 data = validate_success(
-                    post(base, encode(image, image_format)), image.size, expected_faces=expected
+                    post(base, encode(image, image_format)), image.size, expected_people=expected
                 )
-                assert data["analysis_complete"]
-                assert all(face["estimated_age"] is not None for face in data["faces"]), data
+                assert all(face["estimated_age"] is not None for face in data["persons"]), data
                 passed(f"real_{name}_{image_format.lower()}")
         blank = Image.new("RGB", (320, 240), "gray")
-        empty = validate_success(post(base, encode(blank)), blank.size, expected_faces=0)
-        assert empty["decision"] == "inconclusive"
-        assert "no_assessable_person" in empty["reasons"]
-        passed("no_face_inconclusive")
-        for name, altered, reason in (
-            ("blur", photo.filter(ImageFilter.GaussianBlur(5)), "face_blurred"),
-            ("small", photo.resize((160, 160)), "face_too_small"),
+        empty = validate_success(post(base, encode(blank)), blank.size, expected_people=0)
+        assert empty["has_suspected_minor"] is False and empty["evaluated_person_count"] == 0
+        passed("no_person_returns_false_with_zero_evaluated")
+        for name, altered in (
+            ("blur", photo.filter(ImageFilter.GaussianBlur(5))),
+            ("small", photo.resize((160, 160))),
         ):
             data = validate_success(post(base, encode(altered)), altered.size)
-            assert data["decision"] == "inconclusive", data
-            if data["faces"]:
-                assert reason in data["faces"][0]["reasons"], data
-                assert data["faces"][0]["estimated_age"] is None
-            passed(f"quality_{name}_inconclusive")
+            assert all(
+                p["skip_reason"] in {None, "below_area_threshold", "no_usable_crop"}
+                for p in data["persons"]
+            )
+            passed(f"no_extra_quality_gate_{name}")
         # The stored raster is rotated; EXIF 6 restores the original visual orientation.
         exif = Image.Exif()
         exif[274] = 6
         stored = group.transpose(Image.Transpose.ROTATE_90)
         data = validate_success(
-            post(base, encode(stored, "JPEG", exif=exif)), group.size, expected_faces=2
+            post(base, encode(stored, "JPEG", exif=exif)), group.size, expected_people=2
         )
-        assert all(face["estimated_age"] is not None for face in data["faces"])
+        assert all(face["estimated_age"] is not None for face in data["persons"])
         passed("exif_orientation_original_coordinates")
         for name, payload, code, error in (
             ("corrupt", b"not an image", 400, "invalid_image"),
@@ -243,7 +249,7 @@ def run(fixture: Path):
         reply = post(base, encode(group))
         if reply[0] == 504:
             expect_error(reply, 504, "minor_detection_timeout")
-            assert not reply[1]["diagnostics"]["analysis_complete"], reply
+            assert "has_suspected_minor" not in reply[1] and "diagnostics" not in reply[1]
         else:
             expect_error(reply, 503, "resource_busy")
         passed("short_deadline_never_reports_complete_analysis")

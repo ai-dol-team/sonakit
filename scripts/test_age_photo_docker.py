@@ -35,13 +35,16 @@ def validate_photos(base: str, image: Image.Image, photos: Path) -> None:
         result = validate_success(
             post(base, payload, filename="source.jpg", content_type="image/jpeg"),
             photo.size,
-            expected_faces=3,
+            expected_people=3,
         )
-        assert result["analysis_complete"], result
         for left, top in positions:
             assert any(
                 left < x < left + 225 and top < y < top + 225
-                for x, y, _, _ in (face["box"] for face in result["faces"])
+                for x, y, _, _ in (
+                    person["face_box"]
+                    for person in result["persons"]
+                    if person["face_box"] is not None
+                )
             ), result
         print(
             json.dumps({"coverage": image_format, "positions": positions, "faces": 3}), flush=True
@@ -129,9 +132,7 @@ def benchmark(base: str, small: bytes, large: bytes) -> None:
                     "format": kind,
                     "status": status,
                     "ms": round((time.monotonic() - start) * 1000),
-                    "complete": body.get(
-                        "analysis_complete", body.get("diagnostics", {}).get("analysis_complete")
-                    ),
+                    "evaluated_person_count": body.get("evaluated_person_count"),
                     "code": body.get("code"),
                 }
 
@@ -140,9 +141,7 @@ def benchmark(base: str, small: bytes, large: bytes) -> None:
         for row in results:
             assert row["status"] in {200, 503}, row
         assert any(row["format"] == "JPEG" and row["status"] == 200 for row in results), results
-        assert any(row["format"] == "HEIC" and row["status"] == 200 for row in results), (
-            results
-        )
+        assert any(row["format"] == "HEIC" and row["status"] == 200 for row in results), results
         times = sorted(row["ms"] for row in results)
         print(
             json.dumps(

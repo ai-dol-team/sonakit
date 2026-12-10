@@ -42,4 +42,7 @@ architecture remains intact. Runtime imports ONNX Runtime, not Ultralytics.
 The v2 age head outputs regression age, scaled by the official config as
 `raw_age * (max_age - min_age) + avg_age` (0, 122 and 61 respectively). SonaKit consumes
 `age_output` directly; it does not reinterpret gender scores or create minor probabilities.
-The fixed heuristic policy is uncalibrated and must be evaluated on business data.
+The age boundary is configured by `SONAKIT_MINOR_AGE_THRESHOLD` (code default 18;
+repository Compose deployment 15). Person eligibility follows the versioned
+face/person area policy. Facial, body-only and paired estimates are diagnostic
+regressions and require business-data evaluation.

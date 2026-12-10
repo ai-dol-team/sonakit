@@ -72,8 +72,8 @@ def make_payload(case, url, data):
 def summarize(rows, elapsed, concurrency, case):
     codes = Counter(str(r["http_status"]) if r["http_status"] else "client_error" for r in rows)
     good = [r for r in rows if r["valid"]]
-    complete = [r for r in good if r.get("analysis_complete") is True]
-    decisions = Counter(row["decision"] for row in good if "decision" in row)
+    complete = [r for r in good if r.get("evaluated_person_count", 0) > 0]
+    decisions = Counter(row["has_suspected_minor"] for row in good if "has_suspected_minor" in row)
     reasons = Counter(
         r.get("reason") or r.get("code") or "unspecified" for r in rows if r["http_status"] == 503
     )
@@ -96,19 +96,14 @@ def summarize(rows, elapsed, concurrency, case):
         "requests": len(rows),
         "http_status": dict(codes),
         "valid_responses": len(good),
-        "completed_age": len(complete),
-        "decision": dict(decisions),
+        "evaluated_age": len(complete),
+        "has_suspected_minor": dict(decisions),
         "rejection_reasons": dict(reasons),
         "valid_per_second": round(len(good) / elapsed, 3),
-        "complete_age_per_second": round(len(complete) / elapsed, 3),
-        "decisive_age_per_second": round(
-            sum(row.get("decision") in {"minor_suspected", "no_minor_detected"} for row in good)
-            / elapsed,
-            3,
-        ),
+        "evaluated_age_per_second": round(len(complete) / elapsed, 3),
         "latency_all": latency(rows),
         "latency_valid": latency(good),
-        "latency_complete_age": latency(complete),
+        "latency_evaluated_age": latency(complete),
     }
 
 
@@ -204,14 +199,18 @@ def run_level(args, samples, concurrency, output):
                     elif response.status == 200:
                         parsed = json.loads(content)
                         row.update(
-                            decision=parsed.get("decision"),
-                            analysis_complete=parsed.get("analysis_complete"),
+                            has_suspected_minor=parsed.get("has_suspected_minor"),
+                            evaluated_person_count=parsed.get("evaluated_person_count"),
+                            age_threshold=parsed.get("age_threshold"),
                         )
+                        persons = parsed.get("persons", [])
                         row["valid"] = (
-                            parsed.get("decision")
-                            in {"minor_suspected", "no_minor_detected", "inconclusive"}
-                            and isinstance(parsed.get("analysis_complete"), bool)
-                            and parsed.get("face_count") == len(parsed.get("faces", []))
+                            type(parsed.get("has_suspected_minor")) is bool
+                            and isinstance(parsed.get("age_threshold"), int)
+                            and parsed.get("evaluated_person_count")
+                            == sum(p.get("estimated_age") is not None for p in persons)
+                            and parsed.get("skipped_person_count")
+                            == sum(p.get("skip_reason") is not None for p in persons)
                         )
                     else:
                         try:

@@ -13,7 +13,7 @@ from time import monotonic
 import cv2
 import numpy as np
 
-from .models import DEFAULT_POLICY, AgePolicy, MinorDetectionReason
+from .models import DEFAULT_POLICY, AgePolicy, InferenceMode
 
 ASSETS = Path(__file__).parent / "assets"
 MANIFEST = json.loads((ASSETS / "manifest.json").read_text())
@@ -24,19 +24,37 @@ DETECTION_TOP_K = 256
 
 
 @dataclass(frozen=True)
-class FaceCandidate:
-    box: tuple[int, int, int, int]
-    score: float
-    body_box: tuple[int, int, int, int] | None = None
+class PersonCandidate:
+    face_box: tuple[int, int, int, int] | None
+    body_box: tuple[int, int, int, int] | None
+    face_score: float | None
+    body_score: float | None
     occluders: tuple[tuple[tuple[int, int, int, int], bool], ...] = ()
+
+    def eligible(self, width: int, height: int, policy: AgePolicy) -> bool:
+        area = width * height
+        return (
+            self.face_box is not None
+            and self.face_box[2] * self.face_box[3] >= area * policy.min_face_area_ratio
+        ) or (
+            self.body_box is not None
+            and self.body_box[2] * self.body_box[3] >= area * policy.min_person_area_ratio
+        )
 
 
 @dataclass(frozen=True)
-class FaceScan:
-    faces: list[FaceCandidate]
-    reasons: list[MinorDetectionReason]
-    detector_wait_seconds: float = 0
-    unassessed_person_count: int = 0
+class PersonScan:
+    persons: list[PersonCandidate]
+
+
+@dataclass(frozen=True)
+class AgeEstimate:
+    age: float
+    mode: InferenceMode
+
+
+class DetectionBudgetExceeded(RuntimeError):
+    """The detector returned more objects than the bounded association budget."""
 
 
 def verify_models(directory: Path) -> None:
@@ -163,39 +181,51 @@ class LocalAgeProvider:
         self,
         rgb: np.ndarray,
         *,
-        max_faces: int,
         deadline: float,
         min_score: float = DEFAULT_POLICY.min_detection_score,
-    ) -> FaceScan:
+    ) -> PersonScan:
         from mivolo.data.misc import assign_faces
 
         if monotonic() >= deadline:
-            return FaceScan([], [MinorDetectionReason.TIME_LIMIT])
+            raise TimeoutError("Detection deadline exceeded")
         rows = self._detect(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), min_score)
-        reasons = []
         if len(rows) > DETECTION_TOP_K:
-            reasons.append(MinorDetectionReason.DETECTION_LIMIT)
-        rows = rows[:DETECTION_TOP_K]
+            raise DetectionBudgetExceeded
         face_rows, body_rows = rows[rows[:, 5] == 1], rows[rows[:, 5] == 0]
-        if len(face_rows) > max_faces:
-            reasons.append(MinorDetectionReason.FACE_LIMIT)
         assignments, unassigned = assign_faces(
             [self._torch.tensor(row[:4], dtype=self._torch.float32) for row in body_rows],
             [self._torch.tensor(row[:4], dtype=self._torch.float32) for row in face_rows],
         )
         face_boxes = [self._box(row) for row in face_rows]
         body_boxes = [self._box(row) for row in body_rows]
-        faces = []
-        for index, row in enumerate(face_rows[:max_faces]):
+        persons = []
+        for index, row in enumerate(face_rows):
             body_index = assignments[index]
             body = body_boxes[body_index] if body_index is not None else None
             occluders = tuple((box, False) for box in face_boxes) + tuple(
                 (box, True) for i, box in enumerate(body_boxes) if i != body_index
             )
-            faces.append(FaceCandidate(face_boxes[index], float(row[4]), body, occluders))
+            persons.append(
+                PersonCandidate(
+                    face_boxes[index],
+                    body,
+                    float(row[4]),
+                    float(body_rows[body_index][4]) if body_index is not None else None,
+                    occluders,
+                )
+            )
+        for body_index in unassigned:
+            occluders = tuple((box, False) for box in face_boxes) + tuple(
+                (box, True) for i, box in enumerate(body_boxes) if i != body_index
+            )
+            persons.append(
+                PersonCandidate(
+                    None, body_boxes[body_index], None, float(body_rows[body_index][4]), occluders
+                )
+            )
         if monotonic() >= deadline:
-            reasons.append(MinorDetectionReason.TIME_LIMIT)
-        return FaceScan(faces, reasons, unassessed_person_count=len(unassigned))
+            raise TimeoutError("Detection deadline exceeded")
+        return PersonScan(persons)
 
     @staticmethod
     def _box(row) -> tuple[int, int, int, int]:
@@ -205,14 +235,14 @@ class LocalAgeProvider:
         return x1, y1, x2 - x1, y2 - y1
 
     @staticmethod
-    def _body_crop(rgb: np.ndarray, face: FaceCandidate) -> np.ndarray | None:
-        if face.body_box is None:
+    def _body_crop(rgb: np.ndarray, person: PersonCandidate) -> np.ndarray | None:
+        if person.body_box is None:
             return None
-        x, y, width, height = face.body_box
+        x, y, width, height = person.body_box
         if min(width, height) < 50:
             return None
         crop = rgb[y : y + height, x : x + width].copy()
-        for (ox, oy, ow, oh), is_person in face.occluders:
+        for (ox, oy, ow, oh), is_person in person.occluders:
             left, top = max(0, ox - x), max(0, oy - y)
             right, bottom = min(width, ox + ow - x), min(height, oy + oh - y)
             if right <= left or bottom <= top:
@@ -227,15 +257,22 @@ class LocalAgeProvider:
             return None
         return cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)
 
-    def estimate(self, rgb: np.ndarray, face: FaceCandidate) -> float:
-        x, y, width, height = face.box
-        face_crop = cv2.cvtColor(rgb[y : y + height, x : x + width], cv2.COLOR_RGB2BGR)
-        body_crop = None
-        if face.body_box is not None:
-            body_crop = self._body_crop(rgb, face)
-        return self._infer(face_crop, body_crop)
+    def estimate(self, rgb: np.ndarray, person: PersonCandidate) -> AgeEstimate | None:
+        face_crop = None
+        if person.face_box is not None:
+            x, y, width, height = person.face_box
+            face_crop = cv2.cvtColor(rgb[y : y + height, x : x + width], cv2.COLOR_RGB2BGR)
+        body_crop = self._body_crop(rgb, person)
+        if face_crop is None and body_crop is None:
+            return None
+        mode = InferenceMode.FACE_BODY
+        if face_crop is None:
+            mode = InferenceMode.BODY_ONLY
+        elif body_crop is None:
+            mode = InferenceMode.FACE_ONLY
+        return AgeEstimate(self._infer(face_crop, body_crop), mode)
 
-    def _infer(self, face_crop: np.ndarray, body_crop: np.ndarray | None) -> float:
+    def _infer(self, face_crop: np.ndarray | None, body_crop: np.ndarray | None) -> float:
         face_input = self._processor(images=[face_crop])["pixel_values"]
         body_input = self._processor(images=[body_crop])["pixel_values"]
         with self._torch.inference_mode():
@@ -251,24 +288,3 @@ def validate_age_output(raw: np.ndarray) -> float:
     if not 0 <= age <= 122:
         raise ValueError("MiVOLO v2 age output is outside its supported range")
     return age
-
-
-def quality_reasons(
-    rgb: np.ndarray, face: FaceCandidate, policy: AgePolicy = DEFAULT_POLICY
-) -> list[MinorDetectionReason]:
-    x, y, w, h = face.box
-    reasons = []
-    if min(w, h) < policy.min_face_side:
-        reasons.append(MinorDetectionReason.SMALL)
-    gray = cv2.cvtColor(rgb[y : y + h, x : x + w], cv2.COLOR_RGB2GRAY)
-    normalized = cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
-    if float(cv2.Laplacian(normalized, cv2.CV_64F).var()) < policy.min_sharpness:
-        reasons.append(MinorDetectionReason.BLUR)
-    mean = float(normalized.mean())
-    clipped_fraction = float(((normalized < 10) | (normalized > 245)).mean())
-    if (
-        not policy.min_mean_luma <= mean <= policy.max_mean_luma
-        or clipped_fraction > policy.max_clipped_luma_fraction
-    ):
-        reasons.append(MinorDetectionReason.LIGHT)
-    return list(dict.fromkeys(reasons))

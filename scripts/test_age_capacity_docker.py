@@ -74,7 +74,7 @@ def sample_placements(width: int, height: int, sizes: tuple[int, ...]):
 
 
 def measure_faces(labels: list[Reference], faces: list[dict]) -> dict:
-    detections = [tuple(face["box"]) for face in faces]
+    detections = [tuple(face["face_box"]) for face in faces]
     matches, duplicates = match_faces([label.box for label in labels], detections)
     records = []
     for index, label in enumerate(labels):
@@ -91,7 +91,7 @@ def measure_faces(labels: list[Reference], faces: list[dict]) -> dict:
                 iou=round(iou(label.box, detections[predicted]), 4),
                 center_error_px=round(center_error, 2),
                 has_age_estimate=faces[predicted].get("estimated_age") is not None,
-                reasons=faces[predicted]["reasons"],
+                skip_reason=faces[predicted]["skip_reason"],
             )
         records.append(result)
     return {
@@ -115,7 +115,7 @@ def timed_post(base: str, name: str, payload: bytes) -> dict:
         "name": name,
         "code": status,
         "ms": round((monotonic() - started) * 1000),
-        "complete": body.get("diagnostics", body).get("analysis_complete", False),
+        "completed": status == 200,
         "response": body,
     }
 
@@ -123,28 +123,25 @@ def timed_post(base: str, name: str, payload: bytes) -> dict:
 def inspect_coverage(base: str, name: str, size: tuple[int, int], labels, payload) -> dict:
     row = timed_post(base, name, payload)
     result = row.pop("response")
-    if row["code"] == 200:
-        assert result["decision"] in {"minor_suspected", "no_minor_detected", "inconclusive"}, (
-            result
-        )
-    else:
-        assert row["code"] in {422, 503, 504} and "has_suspected_minor" not in result, result
-    diagnostics = result if row["code"] == 200 else result["diagnostics"]
-    assert (diagnostics["width"], diagnostics["height"]) == size
-    assert diagnostics["face_count"] == len(diagnostics["faces"])
-    for face in diagnostics["faces"]:
-        x, y, width, height = face["box"]
-        assert 0 <= x < x + width <= size[0] and 0 <= y < y + height <= size[1]
-    if not row["complete"]:
-        assert diagnostics["reasons"] or any(face["reasons"] for face in diagnostics["faces"])
-        if row["code"] == 200:
-            assert result["decision"] in {"minor_suspected", "inconclusive"}
-    measurement = measure_faces(labels, diagnostics["faces"])
+    if row["code"] != 200:
+        assert row["code"] in {503, 504} and "has_suspected_minor" not in result, result
+        row.update(error_code=result["code"], reason=result.get("reason"))
+        report(name, **row)
+        return row
+    assert type(result["has_suspected_minor"]) is bool
+    assert (result["width"], result["height"]) == size
+    persons = result["persons"]
+    faces = [person for person in persons if person["face_box"] is not None]
+    for person in persons:
+        for key in ("face_box", "body_box"):
+            if person[key] is not None:
+                x, y, width, height = person[key]
+                assert 0 <= x < x + width <= size[0] and 0 <= y < y + height <= size[1]
     row.update(
-        decision=result.get("decision"),
-        error_code=result.get("code"),
-        reasons=diagnostics["reasons"],
-        **measurement,
+        has_suspected_minor=result["has_suspected_minor"],
+        evaluated_person_count=result["evaluated_person_count"],
+        skip_reasons=[p["skip_reason"] for p in persons if p["skip_reason"]],
+        **measure_faces(labels, faces),
     )
     report(name, **row)
     return row
@@ -173,15 +170,6 @@ def coverage(base: str, patch: Image.Image) -> bytes:
             row = inspect_coverage(
                 base, f"faces_{width}x{height}_{index + 1}", (width, height), truth, payload
             )
-            assert all(
-                reason
-                not in {
-                    "detection_budget_exceeded",
-                    "face_limit_exceeded",
-                    "processing_budget_exceeded",
-                }
-                for reason in row["reasons"]
-            ), row
             photo_rows.append(row)
 
     labels = [label for row in photo_rows for label in row["labels"]]
@@ -194,7 +182,7 @@ def coverage(base: str, patch: Image.Image) -> bytes:
             }
             for size in sorted({label["size"] for label in labels})
         },
-        complete=sum(row["complete"] for row in photo_rows),
+        complete=sum(row["completed"] for row in photo_rows),
         attempted=len(photo_rows),
         duplicates=sum(row["duplicates"] for row in photo_rows),
         other_unmatched_detections=sum(row["other_unmatched_detections"] for row in photo_rows),
@@ -213,7 +201,7 @@ def coverage(base: str, patch: Image.Image) -> bytes:
     with crowd:
         payload = jpeg_for_display(crowd, False)
     row = inspect_coverage(base, "crowd_36", (4000, 3000), truth, payload)
-    report("crowd_detection_limit", returned=row["complete"], reasons=row["reasons"])
+    report("crowd_detection_limit", returned=row["completed"], reasons=row.get("skip_reasons", []))
     return payload
 
 
@@ -227,7 +215,9 @@ def coverage_near_pixel_limit(base: str, patch: Image.Image) -> None:
     with photo:
         payload = jpeg_for_display(photo, False)
     row = inspect_coverage(base, "near_40mp", (width, height), truth, payload)
-    report("full_image_resize_coverage", reasons=row["reasons"], complete=row["complete"])
+    report(
+        "full_image_resize_coverage", reasons=row.get("skip_reasons", []), complete=row["completed"]
+    )
 
 
 def coverage_conditions(base: str, reference: Image.Image, patch: Image.Image) -> None:
@@ -271,7 +261,7 @@ def summarize(name: str, rows: list[dict]) -> None:
         statuses=dict(codes),
         p95_ms=percentile([row["ms"] for row in rows], 0.95),
         successful_p95_ms=percentile([row["ms"] for row in recipients], 0.95),
-        completed=sum(row["complete"] for row in recipients),
+        completed=len(recipients),
         error_codes=dict(Counter(row["response"]["code"] for row in rows if row["code"] != 200)),
         busy_reasons=dict(
             Counter(
@@ -281,7 +271,12 @@ def summarize(name: str, rows: list[dict]) -> None:
             )
         ),
         successful_reasons=dict(
-            Counter(reason for row in recipients for reason in row["response"]["reasons"])
+            Counter(
+                p["skip_reason"]
+                for row in recipients
+                for p in row["response"]["persons"]
+                if p["skip_reason"]
+            )
         ),
         worker_peak_rss_kib=worker_high_water_kib(),
     )

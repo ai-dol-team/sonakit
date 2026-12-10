@@ -11,8 +11,12 @@ from PIL import Image
 
 from sonakit.app import app
 from sonakit.capabilities.image_minor_detection import service
-from sonakit.capabilities.image_minor_detection.models import MinorDetectionReason
-from sonakit.capabilities.image_minor_detection.provider import FaceCandidate, FaceScan
+from sonakit.capabilities.image_minor_detection.models import InferenceMode
+from sonakit.capabilities.image_minor_detection.provider import (
+    AgeEstimate,
+    PersonCandidate,
+    PersonScan,
+)
 from sonakit.capabilities.image_minor_detection.remote import PublicResolver, validate_url
 from sonakit.capabilities.image_minor_detection.sources import decode_source
 from sonakit.core import resource_middleware
@@ -46,13 +50,12 @@ def adult_backend(monkeypatch):
     class Backend:
         def scan(self, rgb, **kwargs):
             assert rgb.shape == (48, 31, 3)
-            return FaceScan([FaceCandidate((0, 0, 31, 48), 0.95)], [])
+            return PersonScan([PersonCandidate((0, 0, 31, 48), None, 0.95, None)])
 
         def estimate(self, rgb, face):
-            return 34.0
+            return AgeEstimate(34.0, InferenceMode.FACE_ONLY)
 
     monkeypatch.setattr(service, "_get_provider", Backend)
-    monkeypatch.setattr(service, "quality_reasons", lambda *_: [])
 
 
 @pytest.fixture
@@ -84,7 +87,7 @@ def test_normal_entrypoint_accepts_all_four_sources(client, photo, monkeypatch):
     responses = [client.post(ENDPOINT, **request) for request in sources]
     assert all(response.status_code == 200 for response in responses)
     assert all(response.json() == responses[0].json() for response in responses)
-    assert responses[0].json()["decision"] == "no_minor_detected"
+    assert responses[0].json()["has_suspected_minor"] is False
     spec = client.get("/openapi.json").json()["paths"][ENDPOINT]["post"]
     assert set(spec["requestBody"]["content"]) >= {
         "image/heic",
@@ -197,17 +200,16 @@ def test_admission_rejection_returns_reason_and_retry_header(client, photo, monk
     assert response.headers["Retry-After"] == "1"
 
 
-def test_processing_deadline_returns_error_with_incomplete_diagnostics(client, photo, monkeypatch):
+def test_processing_deadline_returns_error_without_a_screening_result(client, photo, monkeypatch):
     class IncompleteBackend:
         def scan(self, rgb, **kwargs):
-            return FaceScan([], [MinorDetectionReason.TIME_LIMIT])
+            raise TimeoutError("deadline")
 
     monkeypatch.setattr(service, "_get_provider", IncompleteBackend)
     response = client.post(ENDPOINT, content=photo, headers={"Content-Type": "image/png"})
     error = assert_error(response, 504, "minor_detection_timeout")
-    diagnostics = error["diagnostics"]
-    assert diagnostics["analysis_complete"] is False
-    assert "processing_budget_exceeded" in diagnostics["reasons"]
+    assert "diagnostics" not in error
+    assert "has_suspected_minor" not in error
 
 
 def test_invalid_source_does_not_echo_sensitive_payload(client):
@@ -346,7 +348,7 @@ def test_remote_download_checks_response_and_stream(
     )
     if expected == 200:
         assert response.status_code == 200
-        assert response.json()["decision"] == "no_minor_detected"
+        assert response.json()["has_suspected_minor"] is False
     else:
         assert_error(response, expected, code)
 

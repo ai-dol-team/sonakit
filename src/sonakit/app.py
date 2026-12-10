@@ -66,7 +66,8 @@ app = FastAPI(
         {
             "name": "Image Minor Detection",
             "description": (
-                "Screen detected faces in a photo for possible minors using local models."
+                "Screen eligible detected people using local age models "
+                "and a configured age threshold."
             ),
         },
         {
