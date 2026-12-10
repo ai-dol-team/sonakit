@@ -15,9 +15,9 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import ValidationError
 
-from sonakit.capabilities.image_minor_detection import MODULE, service
-from sonakit.capabilities.image_minor_detection.models import AgePolicy, InferenceMode, SkipReason
-from sonakit.capabilities.image_minor_detection.provider import (
+from sonakit.capabilities.image_age_estimation import MODULE, service
+from sonakit.capabilities.image_age_estimation.models import AgePolicy, InferenceMode, SkipReason
+from sonakit.capabilities.image_age_estimation.provider import (
     ASSETS,
     DETECTION_TOP_K,
     MANIFEST,
@@ -26,11 +26,10 @@ from sonakit.capabilities.image_minor_detection.provider import (
     LocalAgeProvider,
     PersonCandidate,
     PersonScan,
-    validate_age_output,
+    validate_age_outputs,
     verify_models,
     verify_sources,
 )
-from sonakit.core.config import Settings
 from sonakit.core.errors import CapabilityError
 from sonakit.core.resource_middleware import ResourceMiddleware
 from sonakit.core.resources import get_scheduler
@@ -55,34 +54,25 @@ class FakeProvider:
     def scan(self, rgb, **kwargs):
         return PersonScan([person(30 + index * 100) for index in range(len(self.ages))])
 
-    def estimate(self, rgb, candidate):
-        self.calls += 1
-        return AgeEstimate(
-            float(self.ages[(candidate.face_box[0] - 30) // 100]), InferenceMode.FACE_ONLY
-        )
+    def estimate_batch(self, rgb, candidates):
+        self.calls += len(candidates)
+        return [
+            AgeEstimate(
+                float(self.ages[(candidate.face_box[0] - 30) // 100]), InferenceMode.FACE_ONLY
+            )
+            for candidate in candidates
+        ]
 
 
 @pytest.fixture
 def provider(monkeypatch):
     runtime = FakeProvider([30])
     monkeypatch.setattr(service, "_get_provider", lambda: runtime)
-    monkeypatch.setattr(service._settings, "minor_age_threshold", 18)
     return runtime
 
 
-@pytest.mark.parametrize(
-    ("ages", "expected"),
-    [
-        ([], False),
-        ([30], False),
-        ([17.999], True),
-        ([18], False),
-        ([18.001], False),
-        ([30, 17.999], True),
-        ([30, 18], False),
-    ],
-)
-def test_boolean_screening_through_application(provider, ages, expected):
+@pytest.mark.parametrize("ages", [[], [30], [17.999], [18], [30, 17.999]])
+def test_public_age_results_through_application(provider, ages):
     from sonakit.app import app
 
     provider.ages = ages
@@ -90,59 +80,42 @@ def test_boolean_screening_through_application(provider, ages, expected):
         app, headers={"X-Request-ID": "4bf92f35-77b3-4daa-b3ce-929d0e0e4736"}
     ) as client:
         response = client.post(
-            "/api/v1/image/minors/detect",
+            "/api/v1/image/age/estimate",
             content=image_bytes(),
             headers={"Content-Type": "image/png"},
         )
     assert response.status_code == 200, response.json()
     data = response.json()
-    assert data["has_suspected_minor"] is expected and data["age_threshold"] == 18
-    assert data["evaluated_person_count"] == len(ages) and data["skipped_person_count"] == 0
-    assert set(data) == {
-        "has_suspected_minor",
-        "age_threshold",
-        "width",
-        "height",
-        "evaluated_person_count",
-        "skipped_person_count",
-        "persons",
-        "model_version",
-        "policy_version",
-    }
+    assert set(data) == {"people"}
+    assert len(data["people"]) == len(ages)
+    for index, result in enumerate(data["people"]):
+        assert set(result) == {"bounding_box", "estimated_age_years"}
+        assert result["estimated_age_years"] == ages[index]
+        assert result["bounding_box"] == pytest.approx(
+            [(30 + index * 100) / 320, 30 / 240, 90 / 320, 110 / 240]
+        )
 
 
 @pytest.mark.parametrize(
-    ("age", "expected"), [(14.999, True), (15, False), (17.999, False), (18, False)]
+    ("face", "body", "expected"),
+    [
+        ((30, 30, 90, 110), (10, 10, 200, 220), [10 / 320, 10 / 240, 200 / 320, 220 / 240]),
+        (None, (10, 10, 200, 220), [10 / 320, 10 / 240, 200 / 320, 220 / 240]),
+        ((30, 30, 90, 110), None, [30 / 320, 30 / 240, 90 / 320, 110 / 240]),
+    ],
 )
-def test_configured_age_boundary_is_used_by_api(provider, monkeypatch, age, expected):
-    monkeypatch.setattr(service._settings, "minor_age_threshold", 15)
-    provider.ages = [age]
-    with TestClient(age_app()) as client:
-        reply = client.post(
-            "/api/v1/image/minors/detect",
-            content=image_bytes(),
-            headers={"Content-Type": "image/png"},
-        )
-    assert reply.status_code == 200
-    assert reply.json()["age_threshold"] == 15
-    assert reply.json()["has_suspected_minor"] is expected
-
-
-def test_age_config_default_environment_validation_and_fingerprint(provider, monkeypatch):
-    monkeypatch.delenv("SONAKIT_MINOR_AGE_THRESHOLD", raising=False)
-    assert Settings().minor_age_threshold == 18
-    monkeypatch.setenv("SONAKIT_MINOR_AGE_THRESHOLD", "15")
-    assert Settings().minor_age_threshold == 15
-    for value in ("0", "123", "15.5", "invalid"):
-        monkeypatch.setenv("SONAKIT_MINOR_AGE_THRESHOLD", value)
-        with pytest.raises(ValidationError):
-            Settings()
-    provider.ages = [17]
-    baseline = service.screen_image(image_bytes())
-    monkeypatch.setattr(service._settings, "minor_age_threshold", 15)
-    deployed = service.screen_image(image_bytes())
-    assert baseline.has_suspected_minor and not deployed.has_suspected_minor
-    assert baseline.policy_version != deployed.policy_version
+def test_public_box_prefers_body_with_face_fallback(provider, monkeypatch, face, body, expected):
+    candidate = PersonCandidate(face, body, 0.9 if face else None, 0.9 if body else None)
+    monkeypatch.setattr(provider, "scan", lambda *a, **kw: PersonScan([candidate]))
+    monkeypatch.setattr(
+        provider,
+        "estimate_batch",
+        lambda rgb, people: [AgeEstimate(23.25, InferenceMode.FACE_BODY) for _ in people],
+    )
+    result = service.estimate_image_ages(image_bytes()).model_dump(mode="json")
+    assert len(result["people"]) == 1
+    assert result["people"][0]["bounding_box"] == pytest.approx(expected)
+    assert result["people"][0]["estimated_age_years"] == 23.25
 
 
 @pytest.mark.parametrize(
@@ -168,48 +141,44 @@ def test_area_filter_skips_inference_and_zero_evaluated_is_explicit(provider, mo
         "scan",
         lambda *a, **kw: PersonScan([PersonCandidate((0, 0, 5, 5), None, 0.9, None)]),
     )
-    result = service.screen_image(image_bytes())
-    assert (
-        not result.has_suspected_minor
-        and result.evaluated_person_count == 0
-        and result.skipped_person_count == 1
-    )
+    result = service.analyze_image(image_bytes())
+    assert result.evaluated_person_count == 0 and result.skipped_person_count == 1
     assert result.persons[0].skip_reason == SkipReason.AREA and provider.calls == 0
 
 
 def test_quality_does_not_add_business_gates(provider):
     out = BytesIO()
     Image.new("RGB", (320, 240), "white").save(out, format="PNG")
-    result = service.screen_image(out.getvalue())
+    result = service.analyze_image(out.getvalue())
     assert result.evaluated_person_count == 1 and provider.calls == 1
 
 
 def test_no_usable_crop_is_skipped_but_inference_exception_is_an_error(provider, monkeypatch):
-    monkeypatch.setattr(provider, "estimate", lambda *a: None)
-    result = service.screen_image(image_bytes())
-    assert not result.has_suspected_minor and result.skipped_person_count == 1
+    monkeypatch.setattr(provider, "estimate_batch", lambda rgb, people: [None] * len(people))
+    result = service.analyze_image(image_bytes())
+    assert result.skipped_person_count == 1
     assert result.persons[0].skip_reason == SkipReason.NO_CROP
 
     def fail(*a):
         raise RuntimeError("private model detail")
 
-    monkeypatch.setattr(provider, "estimate", fail)
+    monkeypatch.setattr(provider, "estimate_batch", fail)
     with pytest.raises(CapabilityError) as exc:
-        service.screen_image(image_bytes())
-    assert exc.value.status_code == 503 and exc.value.code == "age_inference_failed"
+        service.analyze_image(image_bytes())
+    assert exc.value.status_code == 500 and exc.value.code == "age_inference_failed"
     assert exc.value.diagnostics is None and "private" not in str(exc.value)
     monkeypatch.setattr(service, "_get_provider", fail)
     with pytest.raises(CapabilityError) as exc:
-        service.screen_image(image_bytes())
+        service.analyze_image(image_bytes())
     assert exc.value.code == "age_unavailable"
 
 
 @pytest.mark.parametrize("first_age", [10, 30])
-def test_timeout_never_becomes_a_partial_boolean(provider, monkeypatch, first_age):
+def test_timeout_never_becomes_a_partial_success(provider, monkeypatch, first_age):
     provider.ages = [first_age, 30]
     clock = [0.0]
     monkeypatch.setattr(service, "monotonic", lambda: clock[0])
-    original = provider.estimate
+    original = provider.estimate_batch
 
     def slow(rgb, candidate):
         result = original(rgb, candidate)
@@ -217,22 +186,23 @@ def test_timeout_never_becomes_a_partial_boolean(provider, monkeypatch, first_ag
             clock[0] = 1000
         return result
 
-    monkeypatch.setattr(provider, "estimate", slow)
+    monkeypatch.setattr(provider, "estimate_batch", slow)
     with pytest.raises(CapabilityError) as exc:
-        service.screen_image(image_bytes())
-    assert exc.value.status_code == 504 and exc.value.code == "minor_detection_timeout"
+        service.analyze_image(image_bytes())
+    assert exc.value.status_code == 504 and exc.value.code == "image_processing_timeout"
     assert exc.value.diagnostics is None
 
 
-def test_processing_limits_never_return_false(provider, monkeypatch):
+def test_processing_limits_return_errors(provider, monkeypatch):
     monkeypatch.setattr(
         provider,
         "scan",
         lambda *a, **kw: PersonScan([person() for _ in range(service.MAX_PERSONS + 1)]),
     )
     with pytest.raises(CapabilityError) as exc:
-        service.screen_image(image_bytes())
-    assert exc.value.status_code == 503 and exc.value.reason == "person_budget_exceeded"
+        service.analyze_image(image_bytes())
+    assert exc.value.status_code == 422 and exc.value.code == "age_estimation_limit_exceeded"
+    assert exc.value.reason is None
     assert provider.calls == 0
 
     def excessive(*a, **kw):
@@ -240,15 +210,17 @@ def test_processing_limits_never_return_false(provider, monkeypatch):
 
     monkeypatch.setattr(provider, "scan", excessive)
     with pytest.raises(CapabilityError) as exc:
-        service.screen_image(image_bytes())
-    assert exc.value.reason == "detection_budget_exceeded"
+        service.analyze_image(image_bytes())
+    assert exc.value.status_code == 422
+    assert exc.value.code == "age_estimation_limit_exceeded"
+    assert exc.value.reason is None
 
 
 @pytest.mark.parametrize("age", [float("nan"), float("inf"), -1, 123])
-def test_invalid_estimate_never_becomes_a_boolean(provider, age):
+def test_invalid_estimate_returns_error(provider, age):
     provider.ages = [age]
     with pytest.raises(CapabilityError) as exc:
-        service.screen_image(image_bytes())
+        service.analyze_image(image_bytes())
     assert exc.value.code == "age_inference_failed"
 
 
@@ -258,11 +230,11 @@ def test_policy_is_strict_and_fingerprinted(provider, monkeypatch, tmp_path):
             AgePolicy(**old)
     path = tmp_path / "policy.json"
     path.write_text('{"min_face_area_ratio":0.5}')
-    monkeypatch.setattr(service._settings, "minor_detection_policy_path", str(path))
+    monkeypatch.setattr(service._settings, "age_estimation_config_path", str(path))
     service.runtime_policy.cache_clear()
     try:
-        scoped = service.screen_image(image_bytes())
-        baseline = service.screen_image(image_bytes(), policy=AgePolicy())
+        scoped = service.analyze_image(image_bytes())
+        baseline = service.analyze_image(image_bytes(), policy=AgePolicy())
         assert scoped.evaluated_person_count == 0 and baseline.evaluated_person_count == 1
         assert scoped.policy_version != baseline.policy_version
         path.write_text('{"min_face_area_ratio":2}')
@@ -286,7 +258,7 @@ def test_policy_is_strict_and_fingerprinted(provider, monkeypatch, tmp_path):
 )
 def test_invalid_model_outputs_are_rejected(raw):
     with pytest.raises(ValueError, match="MiVOLO v2"):
-        validate_age_output(raw)
+        validate_age_outputs(raw, 1)
 
 
 def test_pinned_sources_are_unmodified():
@@ -324,15 +296,19 @@ def test_official_preprocessing_uses_letterbox_rgb_and_missing_modality():
     ],
 )
 def test_provider_uses_official_modality_inputs(monkeypatch, face_box, body_box, mode):
+    import torch
+
     runtime = object.__new__(LocalAgeProvider)
+    runtime._torch = torch
     rgb = np.full((150, 160, 3), [100, 110, 120], dtype=np.uint8)
     seen = []
 
-    def infer(face_crop, body_crop):
-        seen.append((face_crop, body_crop))
-        return 23.0
+    def processor(*, images):
+        seen.append(images[0])
+        return {"pixel_values": torch.zeros((1, 3, 384, 384))}
 
-    monkeypatch.setattr(runtime, "_infer", infer)
+    runtime._processor = processor
+    monkeypatch.setattr(runtime, "_forward_age_batch", lambda face, body, count: [23.0] * count)
     candidate = PersonCandidate(
         face_box,
         body_box,
@@ -340,29 +316,28 @@ def test_provider_uses_official_modality_inputs(monkeypatch, face_box, body_box,
         0.9 if body_box else None,
         (((30, 30, 30, 30), False),) if face_box else (),
     )
-    estimate = runtime.estimate(rgb, candidate)
-    assert estimate == AgeEstimate(23.0, mode)
-    assert (seen[0][0] is not None) == (face_box is not None)
-    assert (seen[0][1] is not None) == (body_box is not None)
+    estimate = runtime.estimate_batch(rgb, [candidate])
+    assert estimate == [AgeEstimate(23.0, mode)]
+    assert (seen[0] is not None) == (face_box is not None)
+    assert (seen[1] is not None) == (body_box is not None)
     if face_box:
-        np.testing.assert_array_equal(seen[0][0], rgb[30:60, 30:60, ::-1])
+        np.testing.assert_array_equal(seen[0], rgb[30:60, 30:60, ::-1])
     if body_box:
-        assert seen[0][1].shape == (130, 130, 3)
-        np.testing.assert_array_equal(seen[0][1][0, 0], [120, 110, 100])
+        assert seen[1].shape == (130, 130, 3)
+        np.testing.assert_array_equal(seen[1][0, 0], [120, 110, 100])
         if face_box:
-            assert not seen[0][1][20:50, 20:50].any()
+            assert not seen[1][20:50, 20:50].any()
 
 
 def test_provider_skips_an_unusable_body_without_fabricating_missing_inputs(monkeypatch):
     runtime = object.__new__(LocalAgeProvider)
-    monkeypatch.setattr(runtime, "_infer", lambda *a: pytest.fail("No usable model input"))
-    assert (
-        runtime.estimate(
-            np.zeros((150, 160, 3), dtype=np.uint8),
-            PersonCandidate(None, (0, 0, 30, 30), None, 0.9),
-        )
-        is None
+    monkeypatch.setattr(
+        runtime, "_forward_age_batch", lambda *a: pytest.fail("No usable model input")
     )
+    assert runtime.estimate_batch(
+        np.zeros((150, 160, 3), dtype=np.uint8),
+        [PersonCandidate(None, (0, 0, 30, 30), None, 0.9)],
+    ) == [None]
 
 
 def test_yolo_preserves_small_context_and_deduplicates_matched_people(monkeypatch):
@@ -415,13 +390,13 @@ def test_real_models_run_without_network(monkeypatch):
     monkeypatch.setattr(service, "_get_provider", lambda: runtime)
     out = BytesIO()
     Image.new("RGB", (256, 256), "gray").save(out, format="PNG")
-    empty = service.screen_image(out.getvalue())
-    assert not empty.has_suspected_minor and empty.evaluated_person_count == 0
+    empty = service.analyze_image(out.getvalue())
+    assert empty.evaluated_person_count == 0
     rgb = np.asarray(Image.open(BytesIO(image_bytes())))
     for face_crop, body_crop in ((rgb, None), (None, rgb), (rgb, rgb)):
-        assert 0 <= runtime._infer(face_crop, body_crop) <= 122
+        assert 0 <= runtime._infer_batch([face_crop], [body_crop])[0] <= 122
     fixture = Path(__file__).parent / "fixtures/age/astronaut.png"
-    single = service.screen_image(fixture.read_bytes())
+    single = service.analyze_image(fixture.read_bytes())
     assert single.evaluated_person_count == 1
     with Image.open(fixture) as original:
         group = Image.new("RGB", (1600, 512), "gray")
@@ -429,7 +404,7 @@ def test_real_models_run_without_network(monkeypatch):
         group.paste(original, (1024, 0))
         out = BytesIO()
         group.save(out, format="PNG")
-    multiple = service.screen_image(out.getvalue())
+    multiple = service.analyze_image(out.getvalue())
     assert multiple.evaluated_person_count == 2
 
 
@@ -439,9 +414,9 @@ def test_exif_orientation_and_empty_result(provider):
     exif = Image.Exif()
     exif[274] = 6
     Image.new("RGB", (40, 80), "gray").save(out, format="JPEG", exif=exif)
-    result = service.screen_image(out.getvalue())
+    result = service.analyze_image(out.getvalue())
     assert (result.width, result.height) == (80, 40)
-    assert not result.has_suspected_minor and result.evaluated_person_count == 0
+    assert result.evaluated_person_count == 0
 
 
 def test_startup_rejects_missing_or_tampered_weights(tmp_path):
@@ -455,7 +430,7 @@ def test_startup_rejects_missing_or_tampered_weights(tmp_path):
 
 def age_app():
     app = FastAPI()
-    app.add_middleware(ResourceMiddleware, paths=frozenset({"/api/v1/image/minors/detect"}))
+    app.add_middleware(ResourceMiddleware, paths=frozenset({"/api/v1/image/age/estimate"}))
     app.include_router(MODULE.router, prefix=f"/api/v1{MODULE.prefix}")
 
     @app.exception_handler(CapabilityError)
@@ -468,20 +443,20 @@ def age_app():
 def test_api_and_image_error_contract(provider):
     with TestClient(age_app()) as client:
         response = client.post(
-            "/api/v1/image/minors/detect",
+            "/api/v1/image/age/estimate",
             files={"file": ("not-an-extension", image_bytes(), "application/octet-stream")},
         )
         assert response.status_code == 200
-        assert response.json()["has_suspected_minor"] is False
+        assert response.json()["people"][0]["estimated_age_years"] == 30
         invalid = client.post(
-            "/api/v1/image/minors/detect", files={"file": ("fake.png", b"invalid", "image/png")}
+            "/api/v1/image/age/estimate", files={"file": ("fake.png", b"invalid", "image/png")}
         )
         assert invalid.status_code == 400
         assert invalid.json()["code"] == "invalid_image"
 
 
 def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch):
-    router = importlib.import_module("sonakit.capabilities.image_minor_detection.router")
+    router = importlib.import_module("sonakit.capabilities.image_age_estimation.router")
     monkeypatch.setattr(service._settings, "image_request_timeout_seconds", 2.0)
     release = threading.Event()
     app = age_app()
@@ -492,14 +467,14 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
 
     async def exercise():
         started = anyio.Event()
-        result = service.screen_image(image_bytes())
+        result = service.prepare_age_image(image_bytes())
 
         def block(*args, **kwargs):
             anyio.from_thread.run_sync(started.set)
             assert release.wait(3)
             return result
 
-        monkeypatch.setattr(router, "screen_image", block)
+        monkeypatch.setattr(router, "prepare_age_image", block)
         limiter = anyio.to_thread.current_default_thread_limiter()
         previous = limiter.total_tokens
         limiter.total_tokens = 1
@@ -510,7 +485,7 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
 
                 async def post():
                     response = await client.post(
-                        "/api/v1/image/minors/detect", files={"file": ("x.png", image_bytes())}
+                        "/api/v1/image/age/estimate", files={"file": ("x.png", image_bytes())}
                     )
                     assert response.status_code == 200
 
@@ -524,7 +499,7 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
                                 service._settings, "image_request_timeout_seconds", 0.3
                             )
                             busy = await client.post(
-                                "/api/v1/image/minors/detect",
+                                "/api/v1/image/age/estimate",
                                 files={"file": ("x.png", image_bytes())},
                             )
                         assert busy.status_code == 503
@@ -537,7 +512,7 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
                             yield b"invalid multipart data"
 
                         invalid = await client.post(
-                            "/api/v1/image/minors/detect",
+                            "/api/v1/image/age/estimate",
                             content=invalid_body(),
                             headers={"Content-Type": "multipart/form-data; boundary=test"},
                         )
@@ -556,8 +531,9 @@ def test_busy_inference_does_not_starve_other_capabilities(provider, monkeypatch
 
 
 def test_slow_upload_does_not_block_inference_and_releases_upload_slot(provider, monkeypatch):
-    router_module = importlib.import_module("sonakit.capabilities.image_minor_detection.router")
-    monkeypatch.setattr(router_module, "screening_duration_hint", lambda _: 0.01)
+    router_module = importlib.import_module("sonakit.capabilities.image_age_estimation.router")
+    monkeypatch.setattr(router_module, "detection_duration_hint", lambda _: 0.01)
+    monkeypatch.setattr(router_module, "batch_duration_hint", lambda _: 0.01)
     monkeypatch.setattr(service._settings, "image_request_timeout_seconds", 0.5)
 
     async def exercise():
@@ -576,7 +552,7 @@ def test_slow_upload_does_not_block_inference_and_releases_upload_slot(provider,
 
             async def upload():
                 response = await client.post(
-                    "/api/v1/image/minors/detect",
+                    "/api/v1/image/age/estimate",
                     content=slow_body(),
                     headers={"Content-Type": "multipart/form-data; boundary=test"},
                 )
@@ -588,13 +564,13 @@ def test_slow_upload_does_not_block_inference_and_releases_upload_slot(provider,
                 tasks.start_soon(upload)
                 await started.wait()
                 fast = await client.post(
-                    "/api/v1/image/minors/detect", files={"file": ("x.png", payload)}
+                    "/api/v1/image/age/estimate", files={"file": ("x.png", payload)}
                 )
                 assert fast.status_code == 200
                 assert not timed_out.is_set()
 
             recovered = await client.post(
-                "/api/v1/image/minors/detect", files={"file": ("x.png", payload)}
+                "/api/v1/image/age/estimate", files={"file": ("x.png", payload)}
             )
             assert recovered.status_code == 200
             assert provider.calls == 2
@@ -603,11 +579,11 @@ def test_slow_upload_does_not_block_inference_and_releases_upload_slot(provider,
 
 
 def test_disconnected_queued_request_releases_its_buffer_without_inference(provider, monkeypatch):
-    router = importlib.import_module("sonakit.capabilities.image_minor_detection.router")
+    router = importlib.import_module("sonakit.capabilities.image_age_estimation.router")
     payload = image_bytes()
     prefix = b'--photo\r\nContent-Disposition: form-data; name="file"; filename="test.png"\r\n\r\n'
     body = prefix + payload + b"\r\n--photo--\r\n"
-    result = service.screen_image(payload)
+    result = service.prepare_age_image(payload)
 
     async def exercise():
         active = anyio.Event()
@@ -640,14 +616,14 @@ def test_disconnected_queued_request_releases_its_buffer_without_inference(provi
                 },
                 receive,
             )
-            response = await router.screen(request)
+            response = await router.estimate(request)
             if expected == 499:
                 assert response.status_code == expected
                 response_finished.set()
             else:
-                assert response == result
+                assert len(response.people) == len(result.persons)
 
-        monkeypatch.setattr(router, "screen_image", detect)
+        monkeypatch.setattr(router, "prepare_age_image", detect)
         async with anyio.create_task_group() as tasks:
             with anyio.fail_after(3):
                 tasks.start_soon(send_request, anyio.Event(), 200)
@@ -678,12 +654,12 @@ def test_full_application_age_request_id_and_failure_contract(monkeypatch):
     client = TestClient(app)
     try:
         missing_id = client.post(
-            "/api/v1/image/minors/detect", files={"file": ("source.png", image_bytes())}
+            "/api/v1/image/age/estimate", files={"file": ("source.png", image_bytes())}
         )
         assert missing_id.status_code == 400
         request_id = "4bf92f35-77b3-4daa-b3ce-929d0e0e4736"
         failed = client.post(
-            "/api/v1/image/minors/detect",
+            "/api/v1/image/age/estimate",
             files={"file": ("source.png", image_bytes())},
             headers={"X-Request-ID": request_id},
         )
@@ -746,3 +722,154 @@ def test_yolo_accepts_extreme_aspect_ratios(shape):
 
     runtime._detector = Session()
     assert runtime._detect(np.zeros(shape, dtype=np.uint8), 0.4).shape == (0, 6)
+
+
+def test_public_results_keep_skipped_people_without_diagnostics(provider, monkeypatch):
+    candidates = [person(), PersonCandidate((0, 0, 5, 5), None, 0.9, None)]
+    monkeypatch.setattr(provider, "scan", lambda *a, **kw: PersonScan(candidates))
+    monkeypatch.setattr(provider, "estimate_batch", lambda rgb, people: [None] * len(people))
+    with TestClient(age_app()) as client:
+        response = client.post(
+            "/api/v1/image/age/estimate",
+            content=image_bytes(),
+            headers={"Content-Type": "image/png"},
+        )
+    assert response.status_code == 200
+    assert response.json() == {
+        "people": [
+            {
+                "bounding_box": [30 / 320, 30 / 240, 90 / 320, 110 / 240],
+                "estimated_age_years": None,
+            },
+            {"bounding_box": [0, 0, 5 / 320, 5 / 240], "estimated_age_years": None},
+        ]
+    }
+
+
+def test_public_coordinates_use_oriented_image_dimensions(provider, monkeypatch):
+    output = BytesIO()
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (40, 80), "gray").save(output, format="JPEG", exif=exif)
+
+    def scan(rgb, **kwargs):
+        assert rgb.shape == (40, 80, 3)
+        return PersonScan([PersonCandidate((40, 10, 20, 20), None, 0.9, None)])
+
+    monkeypatch.setattr(provider, "scan", scan)
+    monkeypatch.setattr(
+        provider,
+        "estimate_batch",
+        lambda rgb, people: [AgeEstimate(32, InferenceMode.FACE_ONLY) for _ in people],
+    )
+    assert service.estimate_image_ages(output.getvalue()).model_dump(mode="json") == {
+        "people": [{"bounding_box": [0.5, 0.25, 0.25, 0.5], "estimated_age_years": 32}]
+    }
+
+
+def test_active_disconnect_stops_remaining_people_and_releases_resources(provider, monkeypatch):
+    router = importlib.import_module("sonakit.capabilities.image_age_estimation.router")
+    original_watch = router.run_until_disconnect
+    original_estimate = provider.estimate_batch
+    provider.ages = [30] * (service.AGE_BATCH_SIZE + 1)
+    monkeypatch.setattr(
+        provider, "scan", lambda *a, **kw: PersonScan([person()] * len(provider.ages))
+    )
+    payload = image_bytes()
+    cancellation_observed = threading.Event()
+
+    async def exercise():
+        disconnected = anyio.Event()
+
+        async def observe_disconnect(request, operation, *, on_disconnect):
+            def signal():
+                on_disconnect()
+                cancellation_observed.set()
+
+            return await original_watch(request, operation, on_disconnect=signal)
+
+        def estimate(rgb, candidate):
+            result = original_estimate(rgb, candidate)
+            anyio.from_thread.run_sync(disconnected.set)
+            assert cancellation_observed.wait(3)
+            return result
+
+        def request(*, leave):
+            sent = False
+
+            async def receive():
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": payload, "more_body": False}
+                await leave.wait()
+                return {"type": "http.disconnect"}
+
+            return Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/api/v1/image/age/estimate",
+                    "headers": [(b"content-type", b"image/png")],
+                    "state": {},
+                },
+                receive,
+            )
+
+        monkeypatch.setattr(router, "run_until_disconnect", observe_disconnect)
+        monkeypatch.setattr(provider, "estimate_batch", estimate)
+        with anyio.fail_after(5):
+            response = await router.estimate(request(leave=disconnected))
+        assert response.status_code == 499
+        assert provider.calls == service.AGE_BATCH_SIZE
+        scheduler = get_scheduler()
+        assert not scheduler._active and not scheduler._waiting
+
+        monkeypatch.setattr(provider, "estimate_batch", original_estimate)
+        recovered = await router.estimate(request(leave=anyio.Event()))
+        assert len(recovered.people) == len(provider.ages)
+        assert provider.calls == service.AGE_BATCH_SIZE + len(provider.ages)
+        assert not scheduler._active and not scheduler._waiting
+
+    anyio.run(exercise)
+
+
+@pytest.mark.parametrize(("memory_budget", "expected_batches"), [(None, 2), (160 * 1024 * 1024, 3)])
+def test_public_request_schedules_bounded_batches_and_retains_only_rgb(
+    provider, monkeypatch, memory_budget, expected_batches
+):
+    router = importlib.import_module("sonakit.capabilities.image_age_estimation.router")
+    original_run = router.run_work
+    if memory_budget is not None:
+        from sonakit.core.resources import Scheduler
+
+        monkeypatch.setattr(Scheduler, "available_memory", property(lambda _: memory_budget))
+    provider.ages = [30] * (service.AGE_BATCH_SIZE + 1)
+    monkeypatch.setattr(
+        provider, "scan", lambda *a, **kw: PersonScan([person()] * len(provider.ages))
+    )
+    stages = []
+    schedulers = []
+
+    async def observe(request, work, **kwargs):
+        scheduler = get_scheduler()
+        schedulers.append(scheduler)
+        stages.append(kwargs["kind"])
+        if kwargs["kind"] == "image_age_batch":
+            held = [lease for lease in scheduler._active if lease.job.kind == "image_age_detection"]
+            assert len(held) == 1
+            assert held[0].job.demand.cpu == 0
+            assert held[0].job.demand.memory == 320 * 240 * 3
+        return await original_run(request, work, **kwargs)
+
+    monkeypatch.setattr(router, "run_work", observe)
+    with TestClient(age_app()) as client:
+        reply = client.post(
+            "/api/v1/image/age/estimate",
+            content=image_bytes(),
+            headers={"Content-Type": "image/png"},
+        )
+    assert reply.status_code == 200, reply.json()
+    assert len(reply.json()["people"]) == len(provider.ages)
+    assert stages == ["image_probe", "image_age_detection"] + ["image_age_batch"] * expected_batches
+    assert not schedulers[-1]._active and not schedulers[-1]._waiting

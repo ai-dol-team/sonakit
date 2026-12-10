@@ -34,17 +34,14 @@ def validate_photos(base: str, image: Image.Image, photos: Path) -> None:
     for image_format, payload in (("JPEG", encode(photo, "JPEG")), ("HEIC", heic(photo))):
         result = validate_success(
             post(base, payload, filename="source.jpg", content_type="image/jpeg"),
-            photo.size,
             expected_people=3,
         )
         for left, top in positions:
+            face_center_x, face_center_y = left + 228, top + 261
             assert any(
-                left < x < left + 225 and top < y < top + 225
-                for x, y, _, _ in (
-                    person["face_box"]
-                    for person in result["persons"]
-                    if person["face_box"] is not None
-                )
+                x * photo.width <= face_center_x <= (x + width) * photo.width
+                and y * photo.height <= face_center_y <= (y + height) * photo.height
+                for x, y, width, height in (person["bounding_box"] for person in result["people"])
             ), result
         print(
             json.dumps({"coverage": image_format, "positions": positions, "faces": 3}), flush=True
@@ -59,7 +56,7 @@ def validate_photos(base: str, image: Image.Image, photos: Path) -> None:
         payload = (photos / name).read_bytes()
         display_size = size
         reply = post(base, payload)
-        result = validate_success(reply, display_size)
+        result = validate_success(reply)
         print(json.dumps({"photo": name, "size": display_size, "status": reply[0]}), flush=True)
 
     for name, code, error in (
@@ -132,7 +129,9 @@ def benchmark(base: str, small: bytes, large: bytes) -> None:
                     "format": kind,
                     "status": status,
                     "ms": round((time.monotonic() - start) * 1000),
-                    "evaluated_person_count": body.get("evaluated_person_count"),
+                    "evaluated_person_count": sum(
+                        p["estimated_age_years"] is not None for p in body.get("people", [])
+                    ),
                     "code": body.get("code"),
                 }
 

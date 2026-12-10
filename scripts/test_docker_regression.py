@@ -127,7 +127,7 @@ def run(suite):
         "image_compression",
         "image_conversion",
         "image_nudity",
-        "image_minor_detection",
+        "image_age_estimation",
         "qr_code",
         "video_thumbnail",
     }
@@ -135,8 +135,8 @@ def run(suite):
     _, schema = suite.json("/openapi.json")
     paths = schema["paths"]
     assert len(paths) == 11
-    assert "/api/v1/image/minors/detect" in paths
-    suite.case("platform discovery and OpenAPI including minor screening")
+    assert "/api/v1/image/age/estimate" in paths
+    suite.case("platform discovery and OpenAPI including age estimation")
 
     suite.upload("/api/v1/image/compress", image_bytes(), request_id=False, expected=400)
     suite.case("request ID required on existing capabilities")

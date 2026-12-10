@@ -1,4 +1,4 @@
-"""Measure YOLO face coverage and resource limits through the production HTTP API."""
+"""Measure public age results and resource limits through the production HTTP API."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
-from evaluate_age import iou, match_faces
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 from test_age_docker import encode, expect_error, post, server
 from test_age_photo_docker import begin_slow_upload, worker_high_water_kib
@@ -73,41 +72,6 @@ def sample_placements(width: int, height: int, sizes: tuple[int, ...]):
         yield size, "interior", 1024, height // 2 + offset
 
 
-def measure_faces(labels: list[Reference], faces: list[dict]) -> dict:
-    detections = [tuple(face["face_box"]) for face in faces]
-    matches, duplicates = match_faces([label.box for label in labels], detections)
-    records = []
-    for index, label in enumerate(labels):
-        result = {"size": label.size, "location": label.location}
-        if index in matches:
-            predicted = matches[index]
-            expected_x, expected_y, expected_w, expected_h = label.box
-            x, y, width, height = detections[predicted]
-            center_error = math.hypot(
-                x + width / 2 - (expected_x + expected_w / 2),
-                y + height / 2 - (expected_y + expected_h / 2),
-            )
-            result.update(
-                iou=round(iou(label.box, detections[predicted]), 4),
-                center_error_px=round(center_error, 2),
-                has_age_estimate=faces[predicted].get("estimated_age") is not None,
-                skip_reason=faces[predicted]["skip_reason"],
-            )
-        records.append(result)
-    return {
-        "labels": records,
-        "duplicates": duplicates,
-        "other_unmatched_detections": len(detections) - len(matches) - duplicates,
-        "missed_labels": len(labels) - len(matches),
-        "matched_without_estimate": sum(
-            record.get("has_age_estimate") is False for record in records
-        ),
-        "center_error_p95_px": percentile(
-            [item["center_error_px"] for item in records if "iou" in item], 0.95
-        ),
-    }
-
-
 def timed_post(base: str, name: str, payload: bytes) -> dict:
     started = monotonic()
     status, body, _ = post(base, payload, request_id=str(uuid4()))
@@ -124,25 +88,21 @@ def inspect_coverage(base: str, name: str, size: tuple[int, int], labels, payloa
     row = timed_post(base, name, payload)
     result = row.pop("response")
     if row["code"] != 200:
-        assert row["code"] in {503, 504} and "has_suspected_minor" not in result, result
+        assert row["code"] in {422, 500, 503, 504} and "people" not in result, result
         row.update(error_code=result["code"], reason=result.get("reason"))
-        report(name, **row)
-        return row
-    assert type(result["has_suspected_minor"]) is bool
-    assert (result["width"], result["height"]) == size
-    persons = result["persons"]
-    faces = [person for person in persons if person["face_box"] is not None]
-    for person in persons:
-        for key in ("face_box", "body_box"):
-            if person[key] is not None:
-                x, y, width, height = person[key]
-                assert 0 <= x < x + width <= size[0] and 0 <= y < y + height <= size[1]
-    row.update(
-        has_suspected_minor=result["has_suspected_minor"],
-        evaluated_person_count=result["evaluated_person_count"],
-        skip_reasons=[p["skip_reason"] for p in persons if p["skip_reason"]],
-        **measure_faces(labels, faces),
-    )
+    else:
+        assert set(result) == {"people"}
+        for person in result["people"]:
+            assert set(person) == {"bounding_box", "estimated_age_years"}
+            x, y, width, height = person["bounding_box"]
+            assert 0 <= x < x + width <= 1 + 1e-12
+            assert 0 <= y < y + height <= 1 + 1e-12
+        row.update(
+            people=len(result["people"]),
+            evaluated_people=sum(p["estimated_age_years"] is not None for p in result["people"]),
+        )
+    row["reference_people"] = len(labels)
+    row["oriented_size"] = size
     report(name, **row)
     return row
 
@@ -172,24 +132,13 @@ def coverage(base: str, patch: Image.Image) -> bytes:
             )
             photo_rows.append(row)
 
-    labels = [label for row in photo_rows for label in row["labels"]]
     report(
-        "face_size_summary",
-        matched_by_size={
-            size: {
-                "matched": sum(label["size"] == size and "iou" in label for label in labels),
-                "total": sum(label["size"] == size for label in labels),
-            }
-            for size in sorted({label["size"] for label in labels})
-        },
+        "people_coverage_summary",
         complete=sum(row["completed"] for row in photo_rows),
         attempted=len(photo_rows),
-        duplicates=sum(row["duplicates"] for row in photo_rows),
-        other_unmatched_detections=sum(row["other_unmatched_detections"] for row in photo_rows),
-        matched_without_estimate=sum(row["matched_without_estimate"] for row in photo_rows),
-        center_error_p95_px=percentile(
-            [label["center_error_px"] for label in labels if "iou" in label], 0.95
-        ),
+        detected_people=sum(row.get("people", 0) for row in photo_rows),
+        evaluated_people=sum(row.get("evaluated_people", 0) for row in photo_rows),
+        reference_people=sum(row["reference_people"] for row in photo_rows),
         http_p95_ms=percentile([row["ms"] for row in photo_rows], 0.95),
     )
 
@@ -201,7 +150,7 @@ def coverage(base: str, patch: Image.Image) -> bytes:
     with crowd:
         payload = jpeg_for_display(crowd, False)
     row = inspect_coverage(base, "crowd_36", (4000, 3000), truth, payload)
-    report("crowd_detection_limit", returned=row["completed"], reasons=row.get("skip_reasons", []))
+    report("crowd_detection_limit", returned=row["completed"], code=row.get("error_code"))
     return payload
 
 
@@ -215,9 +164,7 @@ def coverage_near_pixel_limit(base: str, patch: Image.Image) -> None:
     with photo:
         payload = jpeg_for_display(photo, False)
     row = inspect_coverage(base, "near_40mp", (width, height), truth, payload)
-    report(
-        "full_image_resize_coverage", reasons=row.get("skip_reasons", []), complete=row["completed"]
-    )
+    report("full_image_resize_coverage", people=row.get("people"), complete=row["completed"])
 
 
 def coverage_conditions(base: str, reference: Image.Image, patch: Image.Image) -> None:
@@ -270,13 +217,10 @@ def summarize(name: str, rows: list[dict]) -> None:
                 if row["code"] == 503
             )
         ),
-        successful_reasons=dict(
-            Counter(
-                p["skip_reason"]
-                for row in recipients
-                for p in row["response"]["persons"]
-                if p["skip_reason"]
-            )
+        successful_estimated_people=sum(
+            p["estimated_age_years"] is not None
+            for row in recipients
+            for p in row["response"]["people"]
         ),
         worker_peak_rss_kib=worker_high_water_kib(),
     )

@@ -6,7 +6,7 @@ import anyio
 import pytest
 from starlette.requests import Request
 
-from sonakit.capabilities.image_minor_detection.upload import (
+from sonakit.capabilities.image_age_estimation.upload import (
     PART_HEADER_BYTES,
     read_image_upload,
 )

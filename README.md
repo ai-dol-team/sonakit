@@ -8,7 +8,7 @@ SonaKit 是一个通用能力服务平台。项目采用 API First 和单点能�
 - JPEG、PNG、WebP 图片压缩
 - JPEG、PNG、WebP 格式转换
 - 本地裸露部位检测与指定区域黑色遮挡
-- 本地人物年龄估计与疑似未成年人检测
+- 图片人物年龄估计
 - 二维码生成与识别
 - 远程视频 JPEG 封面抽帧
 
@@ -254,11 +254,10 @@ docker run --rm -p 62793:62793 \
 
 上游仓库的 [`LICENSE`](https://github.com/notAI-tech/NudeNet/blob/v3/LICENSE) 和 `LICENSE.md` 为 AGPL-3.0 文本，但 [`setup.py`](https://github.com/notAI-tech/NudeNet/blob/v3/setup.py) 标注 MIT。对外提供服务或分发镜像前，需要确认上游代码与模型权重的适用许可；不能仅根据包元数据认定其为 MIT。
 
-## 图片疑似未成年人检测
+## 图片人物年龄估计
 
-`POST /api/v1/image/minors/detect` 使用固定 YOLOv8x person/face 和官方 MiVOLO v2，
-对照片中的有效人物进行年龄筛查。能力标识为 `image_minor_detection`。
-输入支持静态 JPEG、PNG、WebP 和支持的 HEIC/HEIF 主图，格式按实际字节识别。
+`POST /api/v1/image/age/estimate` 返回图片中各人物的位置和估计年龄。
+能力标识为 `image_age_estimation`，OpenAPI 操作为 `estimate_image_ages`。
 
 | Content-Type | 请求体 |
 | --- | --- |
@@ -267,121 +266,52 @@ docker run --rm -p 62793:62793 \
 | `application/json` | `{"source":{"type":"base64","data":"..."}}` |
 | `application/json` | `{"source":{"type":"url","url":"https://example.org/photo.jpg"}}` |
 
-URL 必须直连公网 HTTPS 443，并通过证书和实际连接地址检查；拒绝重定向、私网地址、
-带凭证 URL 及 HTTP 内容编码。图片默认最多 20 MiB、4000 万像素、单边 16384px。
-同一字节内容的四种输入使用同一条解码和推理链路。方向、ICC、透明通道及手机图片
-主图规范化沿用共享图片处理流程。
+支持静态 JPEG、PNG、WebP 和支持的 HEIC/HEIF 主图，按文件内容识别格式。
+默认图片上限为 20 MiB、4000 万像素、单边 16384px。URL 使用直连公网 HTTPS 443，
+要求有效证书，拒绝重定向、私网地址、带凭证 URL 及 HTTP 内容编码。
 
-### 年龄配置与判定
-
-年龄界线只在 [`Settings.minor_age_threshold`](src/sonakit/core/config.py) 配置，
-代码默认 **18**，通过环境变量 `SONAKIT_MINOR_AGE_THRESHOLD` 覆盖，允许 1–122 的整数。
-本仓库 `docker-compose.yml` 的部署配置为 **15**，容器默认资源为 4 CPU、16 GiB。
-环境变量在进程启动时读取，修改后重启服务生效；请求体不接受年龄阈值覆盖。
-
-```bash
-docker compose up --build
-# 使用同一镜像显式配置业务年龄界线：
-docker run --rm -p 62793:62793 --cpus=4 --memory=16g --memory-swap=16g \
-  -e SONAKIT_MINOR_AGE_THRESHOLD=15 sonakit:local
-```
-
-完成筛查返回 HTTP 200，唯一整图结论字段为 `has_suspected_minor`：
-
-- 任一实际评估人物的**原始估龄小于生效阈值**，返回 `true`。
-- 其余情况返回 `false`，包含零有效人物的情况。
-- 比较发生在年龄四舍五入之前。例如阈值 15 时，14.999 命中，15.000 不命中。
-- `false` 表示本次有效目标中未检出疑似未成年人，不能解释为确认所有人物的真实年龄。
+成功返回 HTTP 200，响应只有 `people`，每个人物只有以下两个字段。
 
 ```json
 {
-  "has_suspected_minor": false,
-  "age_threshold": 15,
-  "width": 800,
-  "height": 600,
-  "evaluated_person_count": 1,
-  "skipped_person_count": 0,
-  "persons": [
+  "people": [
     {
-      "face_box": [100, 80, 100, 120],
-      "body_box": [30, 40, 350, 550],
-      "face_score": 0.95,
-      "body_score": 0.97,
-      "estimated_age": 19.6,
-      "inference_mode": "face_body",
-      "skip_reason": null
+      "bounding_box": [0.12, 0.08, 0.30, 0.80],
+      "estimated_age_years": 29.6
+    },
+    {
+      "bounding_box": [0.62, 0.15, 0.20, 0.63],
+      "estimated_age_years": null
     }
-  ],
-  "model_version": "yolov8x-onnx-rect-person-face-b3d071a+mivolo-v2-e8bdd8a-face-body-fp32",
-  "policy_version": "yolov8x-mivolo-v2-person-screening-v2-<configuration-digest>"
+  ]
 }
 ```
 
-坐标均为方向校正后原图的 `[x,y,width,height]`。关联的人脸与人体只返回一个人物。
-`evaluated_person_count` 统计真正取得估龄的人物，`skipped_person_count` 统计跳过的人物；
-两者之和等于 `persons` 长度。零评估通过计数明确表达，不再作为第三种业务状态。
-人脸、人体检测分数仅表示目标检测分数，不作为年龄概率。
+`bounding_box` 为方向校正后图片的归一化 `[x, y, width, height]`，范围为 0–1。
+关联到同一人物的人脸和人体只返回一条结果，使用人体范围；只有人脸时使用人脸范围。
+`estimated_age_years` 以岁为单位，返回估计年龄的原始小数值。
+人物已检出但无法估龄时为 `null`；未检出人物时返回 `{"people":[]}`。
+数组中的顺序仅用于本次结果展示。
 
-### 目标范围与输入模态
-
-检测输入长边缩放至 640、短边按步长 32 最小填充，默认检测分数 0.4、按类别 NMS IoU 0.7。
-使用官方 `assign_faces` 做一对一关联，再按旧镜像目标范围决定是否参与判定：
-
-| 对象 | 面积占方向校正后整图的比例 |
-| --- | --- |
-| 人脸 | 至少 1.5% |
-| 人体 | 至少 10% |
-
-同一人物任一对象达到门槛即可参与。过滤不提前删除检测框，全部原始框仍参与关联及人体
-遮挡处理；小脸可以作为符合人体面积门槛的人物的联合输入。纯小目标人物跳过，
-`skip_reason=below_area_threshold`。目标范围可通过启动时固定的
-`SONAKIT_MINOR_DETECTION_POLICY_PATH` JSON 配置，只包含
-`min_detection_score`、`min_face_area_ratio`、`min_person_area_ratio`。
-年龄界线独立来自 `Settings`，与目标范围共同进入响应的策略摘要。
-
-可用人脸和人体联合估龄；缺少人体时使用官方缺失人体输入；缺少人脸时使用官方缺失人脸
-输入进行人体估龄。`inference_mode` 如实记录 `face_body`、`face_only` 或 `body_only`。
-人体裁剪按官方规则屏蔽脸部及其他人物；短边小于 50px 或屏蔽后剩余非零比例小于 0.4
-时，该人体裁剪不可用。人脸与人体输入均不可用时跳过，`skip_reason=no_usable_crop`。
-跳过人物的 `estimated_age` 和 `inference_mode` 均为 `null`。
-
-不添加人脸清晰度、曝光、眼鼻几何或倾斜角硬门槛；没有关联人脸的人体可独立估龄。
-不使用年龄灰区、双年龄阈值、检测器回退或兼容字段。
-
-### 工程错误与资源控制
-
-图片、裸露检测、视频和年龄推理共用有界资源调度器。模型加载一次并预热；
-ONNX Runtime、PyTorch 及 OpenCV 的原生线程受控，生产 Gunicorn 使用一个 worker。
-一次筛查最多关联 256 个检测对象、估龄 32 个符合范围的人物。
-预算超限返回 `503/resource_busy`，不截断后返回 `false`。
-
-非法输入返回 400/413/415/422，远端获取失败返回 502，过载或模型故障返回 503，
-处理超时返回 504，入站读取超时返回 408。模型故障、无效年龄输出和超时均不包装成
-业务 `false` 或带部分人物结果的成功响应。临时过载附带 `Retry-After`。
-
-### 离线准备与验证
+请求示例（所有媒体请求要求有效的 `X-Request-ID`）：
 
 ```bash
-uv sync --python 3.11 --frozen --all-groups
-uv run python scripts/download_nudity_model.py
-uv run python scripts/download_age_models.py
-uv run --group model-export python scripts/export_minor_detector.py \
-  --directory src/sonakit/capabilities/image_minor_detection/assets \
-  --manifest src/sonakit/capabilities/image_minor_detection/assets/manifest.json
-SONAKIT_MINOR_AGE_THRESHOLD=15 uv run uvicorn sonakit.app:app --host 0.0.0.0 --port 62793
+curl -X POST http://localhost:62793/api/v1/image/age/estimate \
+  -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
+  -F 'file=@photo.jpg'
 ```
 
-Docker 自动下载并核验固定源权重，在断网构建步骤导出动态 ONNX 并校验固定摘要。
-构建完成后删除 `.pt` 源权重和导出工具依赖；运行时只有 ONNX Runtime 检测路径，
-MiVOLO 使用固定源码、官方处理器和本地 Safetensors，不执行远程动态代码或模型下载。
-二进制不提交 Git。模型、处理器及源码的大小、SHA-256 与来源由
-[固定清单](src/sonakit/capabilities/image_minor_detection/assets/manifest.json) 记录。
-权重与代码的许可和归属见 [模型说明](src/sonakit/capabilities/image_minor_detection/assets/README.md)。
+非法输入返回 400/413/415/422，上传超时返回 408，远程获取失败返回 502，
+临时过载或模型不可用返回 503，内部推理失败返回 500，处理超时返回 504。
+单张图片超过人物处理上限返回 `422/age_estimation_limit_exceeded`。
+请求级失败通过统一错误响应表达，临时过载附带 `Retry-After`。
 
-评测使用 [标注评测流程](docs/age-evaluation.md)，人物真实年龄标签与独立身份分区用于
-衡量整图误报、漏检及零评估情况。未经人工核验的疑似素材不能被直接判定为正确命中或误报。
-历史三态 18 岁版本的结果见 [历史验证记录](docs/yolo-minor-screening-validation.md)，
-该记录不代表本次两态、可配置阈值实现的验收。本次开发按要求暂不运行最终测试或重新部署。
+### 部署与离线评测
+
+模型准备、推理配置和评测指标见 [年龄估计工程说明](docs/age-evaluation.md)。
+容器构建会下载并校验固定模型，运行时使用本地模型。
+权重与代码的许可和归属见 [模型说明](src/sonakit/capabilities/image_age_estimation/assets/README.md)。
+模型估计值的误差需通过拍摄时真实年龄标签评测。
 
 ## 二维码生成
 

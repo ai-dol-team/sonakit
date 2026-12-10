@@ -5,8 +5,8 @@ import pillow_heif
 import pytest
 from PIL import Image, ImageCms, ImageDraw
 
-from sonakit.capabilities.image_minor_detection import service
-from sonakit.capabilities.image_minor_detection.provider import (
+from sonakit.capabilities.image_age_estimation import service
+from sonakit.capabilities.image_age_estimation.provider import (
     PersonScan,
 )
 from sonakit.core.errors import (
@@ -124,7 +124,7 @@ def test_decode_time_counts_toward_processing_budget(monkeypatch):
     monkeypatch.setattr(service, "decode_image", slow)
     monkeypatch.setattr(service, "_get_provider", load_model)
     with pytest.raises(CapabilityError) as error:
-        service.screen_image(raw)
+        service.estimate_image_ages(raw)
     assert error.value.status_code == 504
 
 
@@ -141,4 +141,4 @@ def test_age_model_input_preserves_16_bit_grayscale_range(monkeypatch):
             return PersonScan([])
 
     monkeypatch.setattr(service, "_get_provider", Backend)
-    assert service.screen_image(output.getvalue()).has_suspected_minor is False
+    assert service.estimate_image_ages(output.getvalue()).people == []

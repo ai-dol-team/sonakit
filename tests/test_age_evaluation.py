@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from sonakit.capabilities.image_minor_detection.models import MinorDetectionResponse
+from sonakit.capabilities.image_age_estimation.models import ImageAgeAnalysis
 
 BOX = (10, 10, 80, 80)
 
@@ -23,12 +23,10 @@ def example(evaluator, image, split, people, **groups):
     return evaluator.Example(image=image, split=split, people=people, groups=groups)
 
 
-def response(suspected, boxes=(), *, evaluated=True):
-    return MinorDetectionResponse(
+def response(boxes=(), *, evaluated=True):
+    return ImageAgeAnalysis(
         width=400,
         height=300,
-        has_suspected_minor=suspected,
-        age_threshold=18,
         evaluated_person_count=len(boxes) if evaluated else 0,
         skipped_person_count=0 if evaluated else len(boxes),
         model_version="model",
@@ -100,14 +98,14 @@ def test_match_maximizes_one_to_one_recall_and_counts_duplicates(evaluator):
     assert duplicates == 1
 
 
-def test_report_includes_missed_minors_and_keeps_errors_in_denominator(evaluator):
-    minor_box = (200, 200, 30, 30)
+def test_report_includes_age_error_and_keeps_errors_in_denominator(evaluator):
+    small_box = (200, 200, 30, 30)
     rows = [
         example(
             evaluator,
             "mixed.jpg",
             "holdout",
-            [person("a", 30), person("b", 17, minor_box)],
+            [person("a", 30), person("b", 17, small_box)],
             device="ios",
         ),
         example(
@@ -124,27 +122,25 @@ def test_report_includes_missed_minors_and_keeps_errors_in_denominator(evaluator
     assert clusters[0] == clusters[1]
     assert len(set(clusters)) == 4
     outcomes = [
-        evaluator.Outcome(rows[0], clusters[0], 200, response(False, (BOX, BOX))),
-        evaluator.Outcome(rows[1], clusters[1], 190, response(False, (BOX,))),
-        evaluator.Outcome(rows[2], clusters[2], 140, response(True, (BOX,))),
+        evaluator.Outcome(rows[0], clusters[0], 200, response((BOX, BOX))),
+        evaluator.Outcome(rows[1], clusters[1], 190, response((BOX,))),
+        evaluator.Outcome(rows[2], clusters[2], 140, response((BOX,))),
         evaluator.Outcome(rows[3], clusters[3], 20, error="invalid_image"),
         evaluator.Outcome(rows[4], clusters[4], 40, error="age_inference_failed"),
     ]
     report = evaluator.make_report(outcomes)
     overall = report["overall"]
-    assert overall["underage_false_pass"]["fraction"] == 1
-    assert overall["underage_false_pass"]["identity_components"] == 1
-    assert overall["adult_false_block"]["fraction"] == 0.5
-    assert overall["adult_not_cleared"]["fraction"] == 1
     assert overall["request_failure"]["fraction"] == 0.4
-    assert overall["screening_completed"]["fraction"] == 0.6
+    assert overall["estimation_completed"]["fraction"] == 0.6
     assert overall["ground_truth_age_unavailable_images"] == 1
     assert overall["errors"] == {"invalid_image": 1, "age_inference_failed": 1}
     assert report["groups"]["device"]["ios"]["request_failure"]["fraction"] == 0.5
     assert report["local_processing_ms_p95"] == 200
 
     detection = report["detection"]
-    assert detection["underage_false_pass_with_unmatched_minor_images"] == 2
+    assert detection["age_error"]["matched_labeled_people"] == 3
+    assert detection["age_error"]["mae_years"] == pytest.approx(10)
+    assert detection["age_error"]["absolute_error_p90_years"] == 20
     assert detection["duplicate_boxes"] == 1
     assert detection["recall_by_face_short_edge_px"]["<32"]["fraction"] == 0
     assert detection["matched_center_error_px_p95"] == 0
@@ -167,7 +163,7 @@ def test_evaluation_reports_condition_specific_recall_and_unestimated_faces(eval
             example(evaluator, "dim.jpg", "holdout", [dim]),
             0,
             130,
-            result=response(False, (BOX,), evaluated=False),
+            result=response((BOX,), evaluated=False),
         ),
         evaluator.Outcome(
             example(evaluator, "occluded.jpg", "holdout", [hidden]),
@@ -220,21 +216,9 @@ def test_holdout_checks_dataset_and_evaluation_contract(tmp_path, evaluator):
 
 def test_zero_evaluated_is_reported_separately_from_http_errors(evaluator):
     image = example(evaluator, "adult.jpg", "holdout", [person("adult", 30)])
-    result = response(False, (BOX,), evaluated=False)
-    metrics = evaluator.risk_metrics([evaluator.Outcome(image, 0, 10, result=result)])
+    result = response((BOX,), evaluated=False)
+    metrics = evaluator.processing_metrics([evaluator.Outcome(image, 0, 10, result=result)])
     assert metrics["zero_evaluated_person"]["events"] == 1
     assert metrics["request_failure"]["events"] == 0
-    assert metrics["adult_false_block"]["events"] == 0
-    assert metrics["adult_not_cleared"]["events"] == 0
-    assert metrics["screening_completed"]["events"] == 1
+    assert metrics["estimation_completed"]["events"] == 1
     assert metrics["errors"] == {}
-
-
-def test_evaluation_uses_the_deployed_age_boundary(evaluator, monkeypatch):
-    monkeypatch.setattr(evaluator.get_settings(), "minor_age_threshold", 15)
-    older = example(evaluator, "older.jpg", "holdout", [person("older", 17)])
-    younger = example(evaluator, "younger.jpg", "holdout", [person("younger", 14)])
-    assert not evaluator.Outcome(older, 0, 1).has_minor
-    assert evaluator.Outcome(younger, 1, 1).has_minor
-    contract = evaluator.evaluation_contract(evaluator.AgePolicy())
-    assert contract["screening_age_threshold"] == contract["metrics"]["risk_age"] == 15

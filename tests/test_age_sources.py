@@ -10,21 +10,21 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from sonakit.app import app
-from sonakit.capabilities.image_minor_detection import service
-from sonakit.capabilities.image_minor_detection.models import InferenceMode
-from sonakit.capabilities.image_minor_detection.provider import (
+from sonakit.capabilities.image_age_estimation import service
+from sonakit.capabilities.image_age_estimation.models import InferenceMode
+from sonakit.capabilities.image_age_estimation.provider import (
     AgeEstimate,
     PersonCandidate,
     PersonScan,
 )
-from sonakit.capabilities.image_minor_detection.remote import PublicResolver, validate_url
-from sonakit.capabilities.image_minor_detection.sources import decode_source
+from sonakit.capabilities.image_age_estimation.remote import PublicResolver, validate_url
+from sonakit.capabilities.image_age_estimation.sources import decode_source
 from sonakit.core import resource_middleware
 from sonakit.core.config import get_settings
 from sonakit.core.errors import CapabilityError
 from sonakit.core.resources import busy_error
 
-ENDPOINT = "/api/v1/image/minors/detect"
+ENDPOINT = "/api/v1/image/age/estimate"
 
 
 def assert_error(response, status, code):
@@ -34,7 +34,7 @@ def assert_error(response, status, code):
     assert isinstance(error["detail"], str) and error["detail"]
     assert error["request_id"] == response.headers["X-Request-ID"]
     assert error["request_id"] == response.request.headers["X-Request-ID"]
-    assert "has_suspected_minor" not in error
+    assert "people" not in error
     return error
 
 
@@ -52,8 +52,8 @@ def adult_backend(monkeypatch):
             assert rgb.shape == (48, 31, 3)
             return PersonScan([PersonCandidate((0, 0, 31, 48), None, 0.95, None)])
 
-        def estimate(self, rgb, face):
-            return AgeEstimate(34.0, InferenceMode.FACE_ONLY)
+        def estimate_batch(self, rgb, people):
+            return [AgeEstimate(34.0, InferenceMode.FACE_ONLY) for _ in people]
 
     monkeypatch.setattr(service, "_get_provider", Backend)
 
@@ -68,7 +68,7 @@ def client(adult_backend):
 
 
 def test_normal_entrypoint_accepts_all_four_sources(client, photo, monkeypatch):
-    router = importlib.import_module("sonakit.capabilities.image_minor_detection.router")
+    router = importlib.import_module("sonakit.capabilities.image_age_estimation.router")
 
     async def fetch(url, maximum, timeout):
         assert url.raw_host in {"example.org", "www.python.org"}
@@ -87,7 +87,9 @@ def test_normal_entrypoint_accepts_all_four_sources(client, photo, monkeypatch):
     responses = [client.post(ENDPOINT, **request) for request in sources]
     assert all(response.status_code == 200 for response in responses)
     assert all(response.json() == responses[0].json() for response in responses)
-    assert responses[0].json()["has_suspected_minor"] is False
+    assert responses[0].json() == {
+        "people": [{"bounding_box": [0, 0, 1, 1], "estimated_age_years": 34.0}]
+    }
     spec = client.get("/openapi.json").json()["paths"][ENDPOINT]["post"]
     assert set(spec["requestBody"]["content"]) >= {
         "image/heic",
@@ -200,16 +202,16 @@ def test_admission_rejection_returns_reason_and_retry_header(client, photo, monk
     assert response.headers["Retry-After"] == "1"
 
 
-def test_processing_deadline_returns_error_without_a_screening_result(client, photo, monkeypatch):
+def test_processing_deadline_returns_error_without_estimation_results(client, photo, monkeypatch):
     class IncompleteBackend:
         def scan(self, rgb, **kwargs):
             raise TimeoutError("deadline")
 
     monkeypatch.setattr(service, "_get_provider", IncompleteBackend)
     response = client.post(ENDPOINT, content=photo, headers={"Content-Type": "image/png"})
-    error = assert_error(response, 504, "minor_detection_timeout")
+    error = assert_error(response, 504, "image_processing_timeout")
     assert "diagnostics" not in error
-    assert "has_suspected_minor" not in error
+    assert "people" not in error
 
 
 def test_invalid_source_does_not_echo_sensitive_payload(client):
@@ -304,7 +306,7 @@ def test_resolver_checks_the_actual_address_records(monkeypatch):
 def test_remote_download_checks_response_and_stream(
     client, photo, monkeypatch, status, headers, oversize, expected, code
 ):
-    from sonakit.capabilities.image_minor_detection import remote
+    from sonakit.capabilities.image_age_estimation import remote
 
     class Response:
         content_length = len(photo) + 1 if oversize == "declared" else None
@@ -348,13 +350,13 @@ def test_remote_download_checks_response_and_stream(
     )
     if expected == 200:
         assert response.status_code == 200
-        assert response.json()["has_suspected_minor"] is False
+        assert response.json()["people"][0]["estimated_age_years"] == 34.0
     else:
         assert_error(response, expected, code)
 
 
 def test_download_capacity_timeout_and_recovery(adult_backend, monkeypatch, photo):
-    router = importlib.import_module("sonakit.capabilities.image_minor_detection.router")
+    router = importlib.import_module("sonakit.capabilities.image_age_estimation.router")
     monkeypatch.setattr(service._settings, "image_request_timeout_seconds", 1.3)
 
     async def exercise():

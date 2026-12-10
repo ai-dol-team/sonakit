@@ -31,7 +31,8 @@ T = TypeVar("T")
 # Initial execution estimates are in seconds at the requested native parallelism.
 _COST = {
     "image_probe": (0.25, 0.01),
-    "image_minor_detection": (1.0, 0.35),
+    "image_age_detection": (1.0, 0.25),
+    "image_age_batch": (1.0, 0.7),
     "nudity_detect": (1.0, 0.15),
     "nudity_censor": (1.0, 0.18),
     "image_watermark": (1.0, 0.1),
@@ -65,6 +66,7 @@ class Job:
     observed: bool = False
     bypasses: int = 0
     overlapped: bool = False
+    remaining_duration_hint: float = 0
 
 
 class Lease:
@@ -170,10 +172,13 @@ class Scheduler:
     def estimate(self, job: Job) -> float:
         return job.duration_hint * self._latency_factor.get(job.kind, 1.0)
 
-    def _fits(self, job: Job) -> bool:
-        demand = job.demand
-        others = [lease.job.demand for lease in self._active]
-        pending_memory = sum(
+    def completion_estimate(self, job: Job) -> float:
+        return (job.duration_hint + job.remaining_duration_hint) * self._latency_factor.get(
+            job.kind, 1.0
+        )
+
+    def _pending_memory(self) -> int:
+        return sum(
             lease.job.demand.memory
             - (
                 lease.materialized
@@ -182,11 +187,19 @@ class Scheduler:
             )
             for lease in self._active
         )
+
+    @property
+    def available_memory(self) -> int:
+        return max(0, self.sample.memory_headroom - self._pending_memory())
+
+    def _fits(self, job: Job) -> bool:
+        demand = job.demand
+        others = [lease.job.demand for lease in self._active]
         used_cpu = sum(self._cpu(item) for item in others)
         used_connections = sum(item.connections for item in others)
         io_memory = sum(item.memory for item in others if item.connections)
         return (
-            demand.memory + pending_memory <= self.sample.memory_headroom
+            demand.memory <= self.available_memory
             and demand.disk + sum(item.disk for item in others) <= self.sample.disk
             and demand.fds + sum(item.fds for item in others) <= self.sample.fds
             and (
@@ -256,7 +269,11 @@ class Scheduler:
     def _wait_estimate(self, job: Job, now: float) -> float:
         if not job.demand.cpu:
             return 0.0
-        queued = sum(self._cpu(item.demand) * self.estimate(item) for item in self._waiting)
+        queued = 0.0
+        for item in self._waiting:
+            if item is job:
+                break
+            queued += self._cpu(item.demand) * self.estimate(item)
         running = sum(
             self._cpu(item.job.demand)
             * max(0.0, self.estimate(item.job) - (now - item.job.started))
@@ -270,7 +287,7 @@ class Scheduler:
         working = any(
             lease.job.demand.cpu or lease.job.demand.connections for lease in self._active
         )
-        return not working and job.demand.memory > self.sample.memory_headroom
+        return not working and job.demand.memory > self.available_memory
 
     async def _acquire(self, job: Job) -> Lease:
         now = monotonic()
@@ -279,7 +296,7 @@ class Scheduler:
         if now >= job.deadline:
             raise busy_error("queue_timeout")
         if not self._waiting and self._fits(job):
-            if now + self.estimate(job) >= job.deadline:
+            if now + self.completion_estimate(job) >= job.deadline:
                 raise busy_error("deadline_prediction")
             return self._start(job, now)
         if job.demand.disk > self.sample.disk:
@@ -291,7 +308,7 @@ class Scheduler:
             > 2 * self.sample.memory_limit
         ):
             raise busy_error("queue_full")
-        if now + self._wait_estimate(job, now) + self.estimate(job) >= job.deadline:
+        if now + self._wait_estimate(job, now) + self.completion_estimate(job) >= job.deadline:
             raise busy_error("deadline_prediction")
 
         self._waiting.append(job)
@@ -299,12 +316,17 @@ class Scheduler:
             while (now := monotonic()) < job.deadline:
                 self.refresh(now)
                 if self._next() is job:
-                    if now + self.estimate(job) >= job.deadline:
+                    if now + self.completion_estimate(job) >= job.deadline:
                         raise busy_error("deadline_prediction")
                     if self._waiting[0] is not job:
                         self._waiting[0].bypasses += 1
                     job.queue_ms = round((now - queued_at) * 1000)
                     return self._start(job, now)
+                if (
+                    now + self._wait_estimate(job, now) + self.completion_estimate(job)
+                    >= job.deadline
+                ):
+                    raise busy_error("deadline_prediction")
                 if self._waiting[0] is job and self._memory_unavailable(job):
                     raise busy_error("decode_memory", retry=False)
                 with move_on_after(
@@ -328,11 +350,16 @@ class Scheduler:
         disk: int = 0,
         deadline: float | None = None,
         duration_hint: float | None = None,
+        remaining_duration_hint: float = 0,
     ) -> AsyncIterator[Lease]:
         if duration_hint is None:
             duration_hint = _COST.get(kind, (1.0, 0.0))[1]
         job = Job(
-            kind, Demand(memory, cpu, connections, fds, disk), deadline or math.inf, duration_hint
+            kind,
+            Demand(memory, cpu, connections, fds, disk),
+            deadline or math.inf,
+            duration_hint,
+            remaining_duration_hint=remaining_duration_hint,
         )
         lease = await self._acquire(job)
         try:
@@ -361,7 +388,10 @@ def request_deadline(request: Request) -> float:
 
 
 async def run_until_disconnect(
-    request: Request, operation: Callable[[], Awaitable[T]]
+    request: Request,
+    operation: Callable[[], Awaitable[T]],
+    *,
+    on_disconnect: Callable[[], None] | None = None,
 ) -> T | Response:
     result = None
     error = None
@@ -373,6 +403,8 @@ async def run_until_disconnect(
             while (await request.receive())["type"] != "http.disconnect":
                 pass
             disconnected = True
+            if on_disconnect is not None:
+                on_disconnect()
             tasks.cancel_scope.cancel()
 
         tasks.start_soon(watch)
@@ -397,14 +429,21 @@ async def run_work(
     memory: int,
     deadline: float | None = None,
     retain_output: bool = True,
+    retain_memory: Callable[[T], int] | None = None,
     require_on_time: bool = False,
     duration_hint: float | None = None,
+    remaining_duration_hint: float = 0,
 ) -> T:
     scheduler = get_scheduler()
     cpu = _COST[kind][0]
     deadline = deadline if deadline is not None else request_deadline(request)
     async with scheduler.stage(
-        kind, memory=memory, cpu=cpu, deadline=deadline, duration_hint=duration_hint
+        kind,
+        memory=memory,
+        cpu=cpu,
+        deadline=deadline,
+        duration_hint=duration_hint,
+        remaining_duration_hint=remaining_duration_hint,
     ) as lease:
         result = await to_thread.run_sync(work, limiter=scheduler.worker_threads)
         if require_on_time and monotonic() >= deadline:
@@ -412,6 +451,8 @@ async def run_work(
                 "image_processing_timeout", "Image processing exceeded the request deadline.", 504
             )
         content = getattr(result, "content", result)
-        if retain_output and isinstance(content, bytes) and len(content) <= memory:
+        if retain_output and retain_memory is not None:
+            lease.hold_for_response(request, memory=retain_memory(result))
+        elif retain_output and isinstance(content, bytes) and len(content) <= memory:
             lease.hold_for_response(request, memory=len(content))
         return result

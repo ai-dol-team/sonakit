@@ -1,4 +1,4 @@
-"""Test the minor screening API inside a network-isolated production container.
+"""Test the age estimation API inside a network-isolated production container.
 
 Mount this file and tests/fixtures/age/astronaut.png read-only into the container.
 Only the Python standard library and the production Pillow dependency are required.
@@ -24,7 +24,7 @@ from uuid import uuid4
 from PIL import Image, ImageFilter
 
 REQUEST_ID = "4bf92f35-77b3-4daa-b3ce-929d0e0e4736"
-ENDPOINT = "/api/v1/image/minors/detect"
+ENDPOINT = "/api/v1/image/age/estimate"
 
 
 def encode(image: Image.Image, image_format: str = "PNG", **kwargs) -> bytes:
@@ -123,45 +123,29 @@ def server(*, log=None, **overrides):
             process.wait(timeout=5)
 
 
-def validate_success(reply, dimensions, *, expected_people=None):
+def validate_success(reply, *, expected_people=None):
     code, data, headers = reply
     assert code == 200, (code, data)
     assert headers["X-Request-ID"] == REQUEST_ID
-    assert type(data["has_suspected_minor"]) is bool
-    assert (data["width"], data["height"]) == dimensions
-    assert data["age_threshold"] == int(os.environ.get("SONAKIT_MINOR_AGE_THRESHOLD", "18"))
-    assert "mivolo-v2-e8bdd8a" in data["model_version"] and "yolov8x-onnx" in data["model_version"]
-    assert "person-screening-v2" in data["policy_version"]
-    people = data["persons"]
-    evaluated = [p for p in people if p["estimated_age"] is not None]
-    assert data["evaluated_person_count"] == len(evaluated)
-    assert data["skipped_person_count"] == len(people) - len(evaluated)
+    assert set(data) == {"people"}
+    people = data["people"]
+    assert isinstance(people, list)
     if expected_people is not None:
         assert len(people) == expected_people, data
     for person in people:
-        assert person["face_box"] is not None or person["body_box"] is not None
-        for name in ("face_box", "body_box"):
-            box = person[name]
-            if box is not None:
-                x, y, width, height = box
-                assert 0 <= x < x + width <= data["width"] and 0 <= y < y + height <= data["height"]
-        if person["estimated_age"] is None:
-            assert person["skip_reason"] in {"below_area_threshold", "no_usable_crop"}
-            assert person["inference_mode"] is None
-        else:
-            assert 0 <= person["estimated_age"] <= 122 and person["skip_reason"] is None
-            assert person["inference_mode"] in {"face_body", "face_only", "body_only"}
-    assert data["has_suspected_minor"] == any(
-        p["estimated_age"] < data["age_threshold"] for p in evaluated
-    )
-    assert "decision" not in data
+        assert set(person) == {"bounding_box", "estimated_age_years"}
+        x, y, width, height = person["bounding_box"]
+        assert 0 <= x < x + width <= 1 + 1e-12
+        assert 0 <= y < y + height <= 1 + 1e-12
+        age = person["estimated_age_years"]
+        assert age is None or (type(age) in (int, float) and 0 <= age <= 122)
     return data
 
 
 def expect_error(reply, code, error):
     actual, body, headers = reply
     assert actual == code, (actual, body)
-    assert body["code"] == error and "has_suspected_minor" not in body, body
+    assert body["code"] == error and "people" not in body, body
     if error != "invalid_request_id":
         assert body["request_id"] == REQUEST_ID
         assert headers["X-Request-ID"] == REQUEST_ID
@@ -185,32 +169,26 @@ def run(fixture: Path):
         for image_format in ("PNG", "JPEG", "WEBP"):
             for name, image, expected in (("single", photo, 1), ("group", group, 2)):
                 data = validate_success(
-                    post(base, encode(image, image_format)), image.size, expected_people=expected
+                    post(base, encode(image, image_format)), expected_people=expected
                 )
-                assert all(face["estimated_age"] is not None for face in data["persons"]), data
+                assert all(face["estimated_age_years"] is not None for face in data["people"]), data
                 passed(f"real_{name}_{image_format.lower()}")
         blank = Image.new("RGB", (320, 240), "gray")
-        empty = validate_success(post(base, encode(blank)), blank.size, expected_people=0)
-        assert empty["has_suspected_minor"] is False and empty["evaluated_person_count"] == 0
-        passed("no_person_returns_false_with_zero_evaluated")
+        empty = validate_success(post(base, encode(blank)), expected_people=0)
+        assert empty == {"people": []}
+        passed("no_person_returns_empty_people")
         for name, altered in (
             ("blur", photo.filter(ImageFilter.GaussianBlur(5))),
             ("small", photo.resize((160, 160))),
         ):
-            data = validate_success(post(base, encode(altered)), altered.size)
-            assert all(
-                p["skip_reason"] in {None, "below_area_threshold", "no_usable_crop"}
-                for p in data["persons"]
-            )
+            data = validate_success(post(base, encode(altered)))
             passed(f"no_extra_quality_gate_{name}")
         # The stored raster is rotated; EXIF 6 restores the original visual orientation.
         exif = Image.Exif()
         exif[274] = 6
         stored = group.transpose(Image.Transpose.ROTATE_90)
-        data = validate_success(
-            post(base, encode(stored, "JPEG", exif=exif)), group.size, expected_people=2
-        )
-        assert all(face["estimated_age"] is not None for face in data["persons"])
+        data = validate_success(post(base, encode(stored, "JPEG", exif=exif)), expected_people=2)
+        assert all(face["estimated_age_years"] is not None for face in data["people"])
         passed("exif_orientation_original_coordinates")
         for name, payload, code, error in (
             ("corrupt", b"not an image", 400, "invalid_image"),
@@ -248,8 +226,8 @@ def run(fixture: Path):
     with server(SONAKIT_IMAGE_REQUEST_TIMEOUT_SECONDS="0.2") as base:
         reply = post(base, encode(group))
         if reply[0] == 504:
-            expect_error(reply, 504, "minor_detection_timeout")
-            assert "has_suspected_minor" not in reply[1] and "diagnostics" not in reply[1]
+            expect_error(reply, 504, "image_processing_timeout")
+            assert "people" not in reply[1] and "diagnostics" not in reply[1]
         else:
             expect_error(reply, 503, "resource_busy")
         passed("short_deadline_never_reports_complete_analysis")
@@ -264,7 +242,7 @@ def run(fixture: Path):
         [
             sys.executable,
             "-c",
-            "from sonakit.capabilities.image_minor_detection.service "
+            "from sonakit.capabilities.image_age_estimation.service "
             "import validate_runtime; validate_runtime()",
         ],
         env=environment,
@@ -273,7 +251,7 @@ def run(fixture: Path):
         timeout=30,
     )
     assert failure.returncode != 0
-    assert "Age detection requires verified local models" in failure.stderr
+    assert "Age estimation requires verified local models" in failure.stderr
     passed("missing_weights_fail_startup")
     print(
         json.dumps(

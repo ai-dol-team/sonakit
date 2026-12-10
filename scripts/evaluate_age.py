@@ -18,22 +18,24 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from sonakit.capabilities.image_minor_detection.models import (
+from sonakit.capabilities.image_age_estimation.models import (
     AgePolicy,
-    MinorDetectionResponse,
+    ImageAgeAnalysis,
 )
-from sonakit.capabilities.image_minor_detection.provider import (
+from sonakit.capabilities.image_age_estimation.provider import (
+    AGE_BATCH_SIZE,
     DETECTION_EDGE,
     DETECTION_STRIDE,
     DETECTION_TOP_K,
     MANIFEST,
     MODEL_VERSION,
+    age_batch_memory,
 )
-from sonakit.capabilities.image_minor_detection.service import (
+from sonakit.capabilities.image_age_estimation.service import (
     MAX_PERSONS,
     POLICY_VERSION,
+    analyze_image,
     runtime_policy,
-    screen_image,
     validate_runtime,
 )
 from sonakit.core.config import get_settings
@@ -72,32 +74,14 @@ class Outcome:
     example: Example
     cluster: int
     elapsed_ms: float
-    result: MinorDetectionResponse | None = None
+    result: ImageAgeAnalysis | None = None
     error: str | None = None
-
-    @property
-    def decision(self) -> bool | None:
-        return self.result.has_suspected_minor if self.result is not None else None
 
     @property
     def diagnostics(self) -> dict:
         if self.result is not None:
             return self.result.model_dump(mode="json")
         return {}
-
-    @property
-    def has_minor(self) -> bool:
-        return any(
-            person.age is not None and person.age < get_settings().minor_age_threshold
-            for person in self.example.people
-        )
-
-    @property
-    def all_adults(self) -> bool:
-        return bool(self.example.people) and all(
-            person.age is not None and person.age >= get_settings().minor_age_threshold
-            for person in self.example.people
-        )
 
 
 @dataclass(frozen=True)
@@ -250,7 +234,7 @@ def rate(observations: Iterable[tuple[int, bool]]) -> dict[str, object]:
 
 
 def evaluate_example(
-    example: Example, cluster: int, run: Callable[[bytes], MinorDetectionResponse]
+    example: Example, cluster: int, run: Callable[[bytes], ImageAgeAnalysis]
 ) -> Outcome:
     started = time.monotonic()
     try:
@@ -278,26 +262,17 @@ def evaluate_example(
     return outcome
 
 
-def risk_metrics(rows: list[Outcome]) -> dict[str, object]:
+def processing_metrics(rows: list[Outcome]) -> dict[str, object]:
     return {
         "images": len(rows),
-        "underage_false_pass": rate(
-            (row.cluster, row.decision is False) for row in rows if row.has_minor
-        ),
-        "adult_false_block": rate(
-            (row.cluster, row.decision is True) for row in rows if row.all_adults
-        ),
-        "adult_not_cleared": rate(
-            (row.cluster, row.decision is not False) for row in rows if row.all_adults
-        ),
         "request_failure": rate((row.cluster, row.result is None) for row in rows),
         "zero_evaluated_person": rate(
             (row.cluster, row.result is not None and row.result.evaluated_person_count == 0)
             for row in rows
         ),
-        "screening_completed": rate((row.cluster, row.result is not None) for row in rows),
+        "estimation_completed": rate((row.cluster, row.result is not None) for row in rows),
         "ground_truth_age_unavailable_images": sum(
-            bool(row.example.people) and not (row.has_minor or row.all_adults) for row in rows
+            any(person.age is None for person in row.example.people) for row in rows
         ),
         "errors": dict(Counter(row.error for row in rows if row.error)),
     }
@@ -327,7 +302,8 @@ def detection_metrics(rows: list[Outcome]) -> dict[str, object]:
     )
     observations: list[FaceObservation] = []
     skip_reasons: Counter[str] = Counter()
-    duplicate_count = unmatched_count = prediction_count = missed_minor_false_pass = 0
+    duplicate_count = unmatched_count = prediction_count = 0
+    age_errors = []
     for row in rows:
         visible = [person for person in row.example.people if person.box is not None]
         truth = [person.box for person in visible]
@@ -339,12 +315,6 @@ def detection_metrics(rows: list[Outcome]) -> dict[str, object]:
         duplicate_count += duplicates
         unmatched_count += len(predictions) - len(matched) - duplicates
         prediction_count += len(predictions)
-        missed_minor = any(
-            person.age is not None
-            and person.age < get_settings().minor_age_threshold
-            and person.box is None
-            for person in row.example.people
-        )
         for index, box in enumerate(truth):
             person = visible[index]
             prediction_index = matched.get(index)
@@ -352,6 +322,8 @@ def detection_metrics(rows: list[Outcome]) -> dict[str, object]:
                 prediction = faces[prediction_index]
                 x, y, w, h = box
                 px, py, pw, ph = predictions[prediction_index]
+                if person.age is not None and prediction.get("estimated_age") is not None:
+                    age_errors.append(abs(prediction["estimated_age"] - person.age))
                 observation = FaceObservation(
                     cluster=row.cluster,
                     matched=True,
@@ -361,14 +333,10 @@ def detection_metrics(rows: list[Outcome]) -> dict[str, object]:
                 )
             else:
                 observation = FaceObservation(row.cluster, False)
-                missed_minor |= (
-                    person.age is not None and person.age < get_settings().minor_age_threshold
-                )
             observations.append(observation)
             by_size[size_band(box)].append(observation)
             for condition, value in person.conditions.items():
                 by_condition[condition][value].append(observation)
-        missed_minor_false_pass += missed_minor and row.decision is False
         skip_reasons.update(person["skip_reason"] for person in persons if person["skip_reason"])
     overall = face_metrics(observations)
     size_metrics = {band: face_metrics(by_size[band]) for band in SIZE_BANDS}
@@ -394,7 +362,11 @@ def detection_metrics(rows: list[Outcome]) -> dict[str, object]:
             0.50,
         ),
         "matched_center_error_px_p95": overall["matched_center_error_px_p95"],
-        "underage_false_pass_with_unmatched_minor_images": missed_minor_false_pass,
+        "age_error": {
+            "matched_labeled_people": len(age_errors),
+            "mae_years": statistics.mean(age_errors) if age_errors else None,
+            "absolute_error_p90_years": percentile(age_errors, 0.90),
+        },
         "per_person_skip_reasons": dict(skip_reasons),
     }
 
@@ -406,9 +378,9 @@ def make_report(rows: list[Outcome]) -> dict[str, object]:
             groups[name][value].append(row)
     return {
         "images": len(rows),
-        "overall": risk_metrics(rows),
+        "overall": processing_metrics(rows),
         "groups": {
-            name: {value: risk_metrics(group) for value, group in values.items()}
+            name: {value: processing_metrics(group) for value, group in values.items()}
             for name, values in groups.items()
         },
         "detection": detection_metrics(rows),
@@ -427,19 +399,20 @@ def evaluation_contract(policy: AgePolicy) -> dict[str, object]:
         "model_manifest_sha256": canonical_sha256(MANIFEST),
         "runtime_policy_version": POLICY_VERSION,
         "runtime_policy_calibrated": False,
-        "screening_age_threshold": settings.minor_age_threshold,
         "policy": policy.model_dump(),
         "budgets": {
             "max_upload_bytes": settings.max_upload_bytes,
             "max_image_pixels": settings.max_image_pixels,
             "max_image_dimension": settings.max_image_dimension,
             "max_persons": MAX_PERSONS,
+            "age_batch_size": AGE_BATCH_SIZE,
+            "age_batch_workspace_bytes": age_batch_memory(AGE_BATCH_SIZE),
             "detection_input_edge": DETECTION_EDGE,
             "detection_stride": DETECTION_STRIDE,
             "max_candidates": DETECTION_TOP_K,
             "processing_timeout_seconds": settings.image_request_timeout_seconds,
         },
-        "metrics": {"risk_age": settings.minor_age_threshold, "box_iou_threshold": IOU_THRESHOLD},
+        "metrics": {"box_iou_threshold": IOU_THRESHOLD, "age_error": "absolute_years"},
     }
 
 
@@ -460,9 +433,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--split", required=True, choices=("calibration", "holdout"))
-    parser.add_argument(
-        "--policy", type=Path, help="Detection-scope JSON; age boundary comes from Settings"
-    )
+    parser.add_argument("--policy", type=Path, help="Detection-scope JSON")
     parser.add_argument("--expect-policy-sha256", help="Previously recorded policy digest")
     parser.add_argument(
         "--calibration-report",
@@ -488,8 +459,8 @@ def main() -> None:
             verify_calibration_report(args.calibration_report, dataset_sha, contract_sha)
         selected = [row for row in examples if row.split == args.split]
 
-        def run(data: bytes) -> MinorDetectionResponse:
-            return screen_image(data, policy=policy)
+        def run(data: bytes) -> ImageAgeAnalysis:
+            return analyze_image(data, policy=policy)
 
         with contextlib.redirect_stdout(sys.stderr):
             validate_runtime()

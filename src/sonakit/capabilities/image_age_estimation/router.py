@@ -1,3 +1,4 @@
+import threading
 from functools import partial
 from time import monotonic
 
@@ -10,42 +11,37 @@ from sonakit.core.openapi import IMAGE_ERROR_RESPONSES, ErrorResponse
 from sonakit.core.resources import get_scheduler, request_deadline, run_until_disconnect, run_work
 from sonakit.media.images import AGE_PHOTO_FORMATS, prepare_image
 
-from .models import MinorDetectionResponse
+from .models import ImageAgeEstimationResponse
+from .provider import AGE_BATCH_SIZE, AgeEstimate, age_batch_memory
 from .remote import fetch_image, validate_url
-from .service import screen_image, screening_duration_hint
+from .service import (
+    age_response,
+    batch_duration_hint,
+    detection_duration_hint,
+    estimate_age_batch,
+    finish_age_analysis,
+    prepare_age_image,
+)
 from .sources import RAW_MEDIA_TYPES, Base64Source, URLSource, read_source
 
 router = APIRouter()
 
 
 @router.post(
-    "/detect",
-    response_model=MinorDetectionResponse,
-    operation_id="detect_suspected_minors_in_image",
-    summary="Detect suspected minors in an image",
+    "/estimate",
+    response_model=ImageAgeEstimationResponse,
+    operation_id="estimate_image_ages",
+    summary="Estimate ages in an image",
     description=(
-        "Upload a static JPEG, PNG, WebP or supported HEIC/HEIF primary photo. "
-        "Send one multipart file, a binary body, or a JSON Base64/HTTPS source. "
-        "HTTPS on port 443 is accepted from any public domain or public address. "
-        "The URL must respond directly without a redirect. "
-        "The format is detected from the file contents. Export a Live Photo key photo "
-        "or convert ProRAW/DNG and unsupported encodings to JPEG. Resize photos above "
-        "40 megapixels with default settings. YOLO detects faces and people; associated "
-        "detections represent one person. Faces covering at least 1.5% or bodies covering "
-        "at least 10% of the oriented image participate. MiVOLO uses face/body, face-only "
-        "or body-only input. Returns has_suspected_minor=true when any evaluated person's "
-        "unrounded estimate is below the deployed age_threshold (code default: 18). "
-        "False means no suspected minor among evaluated "
-        "people, including zero evaluated people; it does not certify actual age. "
-        "Skipped detections include an explicit reason. Completed screenings return 200; "
-        "input, resource, inference and timeout failures return error responses."
+        "Submit one static JPEG, PNG, WebP or supported HEIC/HEIF photo as a file, "
+        "binary body, or JSON Base64/HTTPS source. Returns each detected person's "
+        "normalized bounding box and estimated age in years. Age is null when it "
+        "could not be estimated. An empty people array means no people were detected."
     ),
     responses={
         **IMAGE_ERROR_RESPONSES,
         200: {
-            "description": (
-                "Boolean screening result with evaluated and skipped person diagnostics."
-            ),
+            "description": ("Detected people with normalized bounds and estimated ages."),
         },
         400: {
             "model": ErrorResponse,
@@ -60,11 +56,12 @@ router = APIRouter()
         502: {"model": ErrorResponse, "description": "Could not download a remote image."},
         422: {
             "model": ErrorResponse,
-            "description": "Required source fields or input parameters are invalid.",
+            "description": "Invalid source parameters or too many people to process.",
         },
+        500: {"model": ErrorResponse, "description": "Age estimation failed."},
         503: {
             "model": ErrorResponse,
-            "description": "A resource, coverage or inference limit prevented a decision.",
+            "description": "Resources or age estimation are temporarily unavailable.",
             "headers": {
                 "Retry-After": {
                     "description": "Wait before retrying a transient busy response.",
@@ -74,7 +71,7 @@ router = APIRouter()
         },
         504: {
             "model": ErrorResponse,
-            "description": "The remote download or screening deadline expired.",
+            "description": "The remote download or image processing deadline expired.",
         },
     },
     openapi_extra={
@@ -126,12 +123,13 @@ router = APIRouter()
         },
     },
 )
-async def screen(request: Request) -> MinorDetectionResponse | Response:
+async def estimate(request: Request) -> ImageAgeEstimationResponse | Response:
     settings = get_settings()
     deadline = request_deadline(request)
     source = await read_source(request, settings.max_upload_bytes)
+    cancellation_event = threading.Event()
 
-    async def process() -> MinorDetectionResponse:
+    async def process() -> ImageAgeEstimationResponse:
         if isinstance(source, URLSource):
             url = validate_url(source.url)
             scheduler = get_scheduler()
@@ -154,17 +152,19 @@ async def screen(request: Request) -> MinorDetectionResponse | Response:
                 acquisition.finish_stage()
                 acquisition.reduce(memory=len(data), connections=0, fds=0)
                 acquisition.account_buffer(len(data))
-                return await _screen_source(request, data, deadline)
+                return await _estimate_source(request, data, deadline, cancellation_event)
         input_lease = request.scope.get("state", {}).get("resource_input_lease")
         if input_lease is not None:
             input_lease.reduce(memory=len(source), disk=0, fds=0)
             input_lease.account_buffer(len(source))
-        return await _screen_source(request, source, deadline)
+        return await _estimate_source(request, source, deadline, cancellation_event)
 
-    return await run_until_disconnect(request, process)
+    return await run_until_disconnect(request, process, on_disconnect=cancellation_event.set)
 
 
-async def _screen_source(request: Request, data: bytes, deadline: float) -> MinorDetectionResponse:
+async def _estimate_source(
+    request: Request, data: bytes, deadline: float, cancellation_event: threading.Event
+) -> ImageAgeEstimationResponse:
     prepared = await run_work(
         request,
         partial(prepare_image, data, allowed=AGE_PHOTO_FORMATS),
@@ -176,13 +176,50 @@ async def _screen_source(request: Request, data: bytes, deadline: float) -> Mino
         memory = 128 * 1024 * 1024 + prepared.pixels * (
             32 if prepared.needs_extra_decode_memory else 24
         )
-        return await run_work(
+        image = await run_work(
             request,
-            partial(screen_image, prepared, deadline=deadline),
-            kind="image_minor_detection",
+            partial(
+                prepare_age_image,
+                prepared,
+                deadline=deadline,
+                cancellation_event=cancellation_event,
+            ),
+            kind="image_age_detection",
             memory=memory,
             deadline=deadline,
-            duration_hint=screening_duration_hint(prepared),
+            duration_hint=detection_duration_hint(prepared),
+            retain_memory=lambda image: image.rgb.nbytes,
         )
+        estimates: list[AgeEstimate | None] = [None] * len(image.persons)
+        offset = 0
+        scheduler = get_scheduler()
+        while offset < len(image.eligible_indices):
+            scheduler.refresh(monotonic())
+            crop_memory = 3 * image.rgb.nbytes
+            available_workspace = max(0, scheduler.available_memory - crop_memory)
+            batch_size = max(1, min(AGE_BATCH_SIZE, available_workspace // age_batch_memory(1)))
+            indices = image.eligible_indices[offset : offset + batch_size]
+            batch = await run_work(
+                request,
+                partial(
+                    estimate_age_batch,
+                    image,
+                    indices,
+                    deadline=deadline,
+                    cancellation_event=cancellation_event,
+                ),
+                kind="image_age_batch",
+                memory=age_batch_memory(len(indices)) + crop_memory,
+                deadline=deadline,
+                duration_hint=batch_duration_hint(len(indices)),
+                remaining_duration_hint=batch_duration_hint(
+                    len(image.eligible_indices) - offset - len(indices)
+                ),
+                retain_output=False,
+            )
+            for index, estimate in zip(indices, batch, strict=True):
+                estimates[index] = estimate
+            offset += len(indices)
+        return age_response(finish_age_analysis(image, estimates))
     finally:
         prepared.close()

@@ -4,14 +4,11 @@ from .router import router
 from .service import validate_runtime
 
 MODULE = CapabilityModule(
-    name="image_minor_detection",
-    description=(
-        "Screen eligible detected people using face/body age estimates "
-        "and a configured age threshold."
-    ),
-    prefix="/image/minors",
+    name="image_age_estimation",
+    description="Estimate the age of each detected person in an image.",
+    prefix="/image/age",
     router=router,
-    tags=("Image Minor Detection",),
+    tags=("Image Age Estimation",),
     validate_runtime=validate_runtime,
 )
 capability = MODULE

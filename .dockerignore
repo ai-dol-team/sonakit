@@ -19,6 +19,6 @@ build/
 docker-compose*.yml
 main.py
 src/sonakit/capabilities/image_nudity/assets/*.onnx
-src/sonakit/capabilities/image_minor_detection/assets/*.pt
-src/sonakit/capabilities/image_minor_detection/assets/*.onnx
-src/sonakit/capabilities/image_minor_detection/assets/*.safetensors
+src/sonakit/capabilities/image_age_estimation/assets/*.pt
+src/sonakit/capabilities/image_age_estimation/assets/*.onnx
+src/sonakit/capabilities/image_age_estimation/assets/*.safetensors

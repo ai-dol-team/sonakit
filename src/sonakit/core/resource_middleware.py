@@ -19,7 +19,7 @@ from sonakit.core.request_body import (
 )
 from sonakit.core.resources import IO_IDLE_SECONDS, get_scheduler
 
-MINOR_DETECTION_PATH = "/api/v1/image/minors/detect"
+AGE_ESTIMATION_PATH = "/api/v1/image/age/estimate"
 
 
 class ResourceMiddleware:
@@ -53,7 +53,7 @@ class ResourceMiddleware:
                 # ASGI chunks plus the assembled body can coexist briefly.
                 spool = (
                     reserved
-                    if media_type == "multipart/form-data" and path != MINOR_DETECTION_PATH
+                    if media_type == "multipart/form-data" and path != AGE_ESTIMATION_PATH
                     else 0
                 )
                 lease = await stack.enter_async_context(
@@ -117,7 +117,7 @@ class ResourceMiddleware:
 
     @staticmethod
     def _body_limit(path: str, media_type: str, maximum: int) -> int:
-        if path == MINOR_DETECTION_PATH:
+        if path == AGE_ESTIMATION_PATH:
             if media_type == "application/json":
                 return base64_data_limit(maximum) + IMAGE_SOURCE_JSON_OVERHEAD_BYTES
             return maximum + (

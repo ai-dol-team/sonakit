@@ -64,11 +64,8 @@ app = FastAPI(
             "description": "Detect body regions and black out selected categories locally.",
         },
         {
-            "name": "Image Minor Detection",
-            "description": (
-                "Screen eligible detected people using local age models "
-                "and a configured age threshold."
-            ),
+            "name": "Image Age Estimation",
+            "description": "Estimate each detected person’s age in an image.",
         },
         {
             "name": "QR Code",

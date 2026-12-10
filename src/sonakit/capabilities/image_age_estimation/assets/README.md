@@ -20,7 +20,7 @@ performs no paid procurement and makes no claim of existing commercial authoriza
 `manifest.json` pins every model/config artifact and official source file, including
 its original URL, size and SHA-256 hash. `scripts/download_age_models.py` verifies
 vendored sources and downloads weights only during preparation/build. The detector is
-exported using `scripts/export_minor_detector.py` and the pinned `model-export` dependency
+exported using `scripts/export_age_detector.py` and the pinned `model-export` dependency
 group. Export metadata excludes timestamps; the resulting ONNX size and SHA-256 must
 match the application manifest. The build removes source `.pt` weights and export-only
 dependencies before packaging. Runtime verifies
@@ -39,10 +39,14 @@ mask faces and other people before official preprocessing. Missing or unusable b
 crops use the official `images=[None]` representation. The original six-channel
 architecture remains intact. Runtime imports ONNX Runtime, not Ultralytics.
 
+Inference uses at most two people per forward pass, reduced to one under memory
+pressure. Model weights and preprocessed tensors use channels-last memory layout
+with FP32 arithmetic. Raw crops are processed one person at a time and released
+before the next crop, while only fixed-size tensors accumulate for the batch.
+
 The v2 age head outputs regression age, scaled by the official config as
 `raw_age * (max_age - min_age) + avg_age` (0, 122 and 61 respectively). SonaKit consumes
 `age_output` directly; it does not reinterpret gender scores or create minor probabilities.
-The age boundary is configured by `SONAKIT_MINOR_AGE_THRESHOLD` (code default 18;
-repository Compose deployment 15). Person eligibility follows the versioned
-face/person area policy. Facial, body-only and paired estimates are diagnostic
-regressions and require business-data evaluation.
+Person eligibility follows the detection configuration loaded through
+`SONAKIT_AGE_ESTIMATION_CONFIG_PATH`. Facial, body-only and paired estimates
+require evaluation against verified age labels.

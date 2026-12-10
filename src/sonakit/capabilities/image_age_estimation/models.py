@@ -5,7 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class AgePolicy(BaseModel):
-    """Versioned detection scope; the age boundary is configured in Settings."""
+    """Internal configuration for age estimation detection scope."""
 
     model_config = ConfigDict(
         frozen=True, extra="forbid", allow_inf_nan=False, validate_default=True
@@ -35,7 +35,7 @@ Box = tuple[Pixel, Pixel, Side, Side]
 Score = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 
 
-class PersonScreeningResult(BaseModel):
+class PersonAgeAnalysis(BaseModel):
     face_box: Box | None
     body_box: Box | None
     face_score: Score | None
@@ -44,24 +44,48 @@ class PersonScreeningResult(BaseModel):
         ge=0,
         le=122,
         allow_inf_nan=False,
-        description="Unrounded age regression; not verified actual age or minor probability.",
+        description="Age regression in years.",
     )
     inference_mode: InferenceMode | None
     skip_reason: SkipReason | None
 
 
-class MinorDetectionResponse(BaseModel):
-    has_suspected_minor: bool = Field(
-        description=(
-            "Any evaluated person has an unrounded estimate below age_threshold. "
-            "False also covers zero evaluated people."
-        )
-    )
-    age_threshold: int = Field(ge=1, le=122)
+class ImageAgeAnalysis(BaseModel):
+    """Internal inference diagnostics for logging and offline evaluation."""
+
     width: int = Field(gt=0)
     height: int = Field(gt=0)
     evaluated_person_count: int = Field(ge=0)
     skipped_person_count: int = Field(ge=0)
-    persons: list[PersonScreeningResult]
+    persons: list[PersonAgeAnalysis]
     model_version: str
     policy_version: str
+
+
+UnitValue = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+UnitSide = Annotated[float, Field(gt=0, le=1, allow_inf_nan=False)]
+
+
+class PersonAgeEstimation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bounding_box: tuple[UnitValue, UnitValue, UnitSide, UnitSide] = Field(
+        description=(
+            "Normalized [x, y, width, height] in the orientation-corrected image. "
+            "Uses the person's body bounds when detected, otherwise face bounds."
+        )
+    )
+    estimated_age_years: float | None = Field(
+        ge=0,
+        le=122,
+        allow_inf_nan=False,
+        description="Estimated age in years. Null when age could not be estimated.",
+    )
+
+
+class ImageAgeEstimationResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    people: list[PersonAgeEstimation] = Field(
+        description="Detected people. Empty when no people were detected."
+    )

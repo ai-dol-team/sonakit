@@ -11,5 +11,4 @@ services:
     environment:
       SERVICE_NAME: "sonakit"
       GUNICORN_TIMEOUT: "120"
-      SONAKIT_MINOR_AGE_THRESHOLD: ${SONAKIT_MINOR_AGE_THRESHOLD:-15}
     restart: unless-stopped

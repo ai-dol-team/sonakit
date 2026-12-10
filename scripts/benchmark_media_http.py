@@ -48,14 +48,14 @@ def make_payload(case, url, data):
         return "/api/v1/video/thumbnail", "application/json", body
     if case == "age-url":
         body = json.dumps({"source": {"type": "url", "url": url}}).encode()
-        return "/api/v1/image/minors/detect", "application/json", body
+        return "/api/v1/image/age/estimate", "application/json", body
     if case == "age-raw":
-        return "/api/v1/image/minors/detect", "application/octet-stream", data
+        return "/api/v1/image/age/estimate", "application/octet-stream", data
     if case == "age-base64":
         body = json.dumps(
             {"source": {"type": "base64", "data": base64.b64encode(data).decode()}}
         ).encode()
-        return "/api/v1/image/minors/detect", "application/json", body
+        return "/api/v1/image/age/estimate", "application/json", body
     boundary = "sonakit-" + uuid.uuid4().hex
     body = (
         (
@@ -66,14 +66,13 @@ def make_payload(case, url, data):
         + data
         + f"\r\n--{boundary}--\r\n".encode()
     )
-    return "/api/v1/image/minors/detect", "multipart/form-data; boundary=" + boundary, body
+    return "/api/v1/image/age/estimate", "multipart/form-data; boundary=" + boundary, body
 
 
 def summarize(rows, elapsed, concurrency, case):
     codes = Counter(str(r["http_status"]) if r["http_status"] else "client_error" for r in rows)
     good = [r for r in rows if r["valid"]]
     complete = [r for r in good if r.get("evaluated_person_count", 0) > 0]
-    decisions = Counter(row["has_suspected_minor"] for row in good if "has_suspected_minor" in row)
     reasons = Counter(
         r.get("reason") or r.get("code") or "unspecified" for r in rows if r["http_status"] == 503
     )
@@ -97,7 +96,6 @@ def summarize(rows, elapsed, concurrency, case):
         "http_status": dict(codes),
         "valid_responses": len(good),
         "evaluated_age": len(complete),
-        "has_suspected_minor": dict(decisions),
         "rejection_reasons": dict(reasons),
         "valid_per_second": round(len(good) / elapsed, 3),
         "evaluated_age_per_second": round(len(complete) / elapsed, 3),
@@ -198,19 +196,23 @@ def run_level(args, samples, concurrency, output):
                         )
                     elif response.status == 200:
                         parsed = json.loads(content)
-                        row.update(
-                            has_suspected_minor=parsed.get("has_suspected_minor"),
-                            evaluated_person_count=parsed.get("evaluated_person_count"),
-                            age_threshold=parsed.get("age_threshold"),
+                        people = parsed.get("people", [])
+                        row["evaluated_person_count"] = sum(
+                            p.get("estimated_age_years") is not None for p in people
                         )
-                        persons = parsed.get("persons", [])
                         row["valid"] = (
-                            type(parsed.get("has_suspected_minor")) is bool
-                            and isinstance(parsed.get("age_threshold"), int)
-                            and parsed.get("evaluated_person_count")
-                            == sum(p.get("estimated_age") is not None for p in persons)
-                            and parsed.get("skipped_person_count")
-                            == sum(p.get("skip_reason") is not None for p in persons)
+                            set(parsed) == {"people"}
+                            and isinstance(people, list)
+                            and all(
+                                set(p) == {"bounding_box", "estimated_age_years"}
+                                and len(p["bounding_box"]) == 4
+                                and all(0 <= v <= 1 for v in p["bounding_box"])
+                                and (
+                                    p["estimated_age_years"] is None
+                                    or 0 <= p["estimated_age_years"] <= 122
+                                )
+                                for p in people
+                            )
                         )
                     else:
                         try:
@@ -317,7 +319,7 @@ def main():
             paths = json.load(response)["paths"]
         required = []
         if args.case.startswith("age-") or args.case == MIXED:
-            required.append("/api/v1/image/minors/detect")
+            required.append("/api/v1/image/age/estimate")
         if args.case.startswith("video-") or args.case == MIXED:
             required.append("/api/v1/video/thumbnail")
         if any("post" not in paths.get(path, {}) for path in required):

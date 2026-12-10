@@ -15,7 +15,7 @@ Sources and licensing:
   separate authorization; development here does not establish such authorization.
 
 The complete file list, original fixed-revision URLs, byte sizes and SHA-256 hashes are
-in `src/sonakit/capabilities/image_minor_detection/assets/manifest.json`. The preparation script
+in `src/sonakit/capabilities/image_age_estimation/assets/manifest.json`. The preparation script
 verifies the vendored files; runtime verifies the installed files before importing
 implementation modules. Do not run formatters or apply patches to upstream files.
 An upstream change requires a deliberate source/revision/hash update and validation.

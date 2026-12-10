@@ -37,7 +37,7 @@ class Job:
     path: str
     data: bytes
     media_type: str
-    screening: bool = False
+    estimation: bool = False
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,7 @@ class Result:
     reason: str | None
     elapsed_ms: int
     complete: bool
-    screening: bool
+    estimation: bool
 
 
 def send(base: str, job: Job) -> Result:
@@ -73,8 +73,8 @@ def send(base: str, job: Job) -> Result:
             response.status,
             body.get("reason") or body.get("code"),
             round((time.monotonic() - started) * 1000),
-            response.status == 200 and body.get("analysis_complete", True),
-            job.screening,
+            response.status == 200 and (not job.estimation or isinstance(body.get("people"), list)),
+            job.estimation,
         )
 
 
@@ -85,7 +85,7 @@ def percentile(values, quantile):
 def summarize(rows: list[Result], elapsed: float) -> dict:
     successful = [row.elapsed_ms for row in rows if row.status == 200]
     complete = sum(row.complete for row in rows)
-    screen = [row for row in rows if row.screening]
+    screen = [row for row in rows if row.estimation]
     return {
         "requests": len(rows),
         "elapsed_seconds": round(elapsed, 3),
@@ -93,9 +93,9 @@ def summarize(rows: list[Result], elapsed: float) -> dict:
         "complete_per_second": round(complete / elapsed, 3),
         "complete": complete,
         "complete_fraction": round(complete / len(rows), 4),
-        "screening_http_200": sum(row.status == 200 for row in screen),
-        "screening_complete": sum(row.complete for row in screen),
-        "screening_errors": dict(Counter(row.reason for row in screen if row.status != 200)),
+        "estimation_http_200": sum(row.status == 200 for row in screen),
+        "estimation_complete": sum(row.complete for row in screen),
+        "estimation_errors": dict(Counter(row.reason for row in screen if row.status != 200)),
         "success_p95_ms": percentile(successful, 0.95),
         "success_p99_ms": percentile(successful, 0.99),
         "all_p95_ms": percentile([row.elapsed_ms for row in rows], 0.95),
@@ -132,7 +132,7 @@ def stage_timings(log_path: Path, rows: list[Result]) -> dict:
         if row is None:
             continue
         event_name = event.get("event")
-        if event_name in {"resource.stage.completed", "screen.stage.completed"}:
+        if event_name in {"resource.stage.completed", "age.stage.completed"}:
             stage = event["stage"]
         elif event_name == "age.image.decoded":
             stage = "decode"
@@ -182,17 +182,17 @@ def workload(picture: Image.Image, port: int, detection_path: str) -> list[Job]:
     age_url = {"source": {"type": "url", "url": PHOTO_URL}}
     video_url = {"video_url": f"http://127.0.0.1:{port}/clip.mp4", "max_output_width": 320}
     return [
-        Job("small_jpeg", detection_path, small, "image/jpeg", screening=True),
-        Job("large_heic", detection_path, large, "image/heic", screening=True),
+        Job("small_jpeg", detection_path, small, "image/jpeg", estimation=True),
+        Job("large_heic", detection_path, large, "image/heic", estimation=True),
         Job(
             "public_url",
             detection_path,
             json.dumps(age_url).encode(),
             "application/json",
-            screening=True,
+            estimation=True,
         ),
-        Job("group_two", detection_path, group(picture, 2), "image/jpeg", screening=True),
-        Job("group_four", detection_path, group(picture, 4), "image/jpeg", screening=True),
+        Job("group_two", detection_path, group(picture, 2), "image/jpeg", estimation=True),
+        Job("group_four", detection_path, group(picture, 4), "image/jpeg", estimation=True),
         Job(
             "nudity",
             "/api/v1/image/nudity/detect",
@@ -278,7 +278,7 @@ def run_benchmark(args, directory: Path, jobs: list[Job]) -> dict:
             name: value - memory_before[name]
             for name, value in cgroup_counters("memory.events").items()
         },
-        "serial_screening": {
+        "serial_estimation": {
             "stages": stage_timings(steady_log, serial),
             "rows": [asdict(row) for row in serial],
         },

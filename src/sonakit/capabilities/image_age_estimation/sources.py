@@ -1,4 +1,4 @@
-"""Decode one encoded photo from a minor screening request."""
+"""Decode one encoded photo from a age estimation request."""
 
 from __future__ import annotations
 

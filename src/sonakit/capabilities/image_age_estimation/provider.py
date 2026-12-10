@@ -21,6 +21,14 @@ MODEL_VERSION = MANIFEST["model_version"]
 DETECTION_EDGE = 640
 DETECTION_STRIDE = 32
 DETECTION_TOP_K = 256
+AGE_BATCH_SIZE = 2
+
+
+def age_batch_memory(batch_count: int) -> int:
+    """Reserve crop, tensor and activation workspace independently of shared model weights."""
+    if not 1 <= batch_count <= AGE_BATCH_SIZE:
+        raise ValueError("Age batch size is outside the bounded inference capacity")
+    return batch_count * 128 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -128,10 +136,11 @@ class LocalAgeProvider:
             for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")
         ):
             raise RuntimeError("MiVOLO checkpoint differs from the pinned architecture")
-        self._age.to(device="cpu", dtype=torch.float32).eval()
+        self._age.to(device="cpu", dtype=torch.float32, memory_format=torch.channels_last).eval()
         self._detect(np.zeros((640, 640, 3), dtype=np.uint8), DEFAULT_POLICY.min_detection_score)
-        self._infer(
-            np.zeros((384, 384, 3), dtype=np.uint8), np.zeros((384, 384, 3), dtype=np.uint8)
+        self._infer_batch(
+            [np.zeros((384, 384, 3), dtype=np.uint8)],
+            [np.zeros((384, 384, 3), dtype=np.uint8)],
         )
 
     def _detect(self, bgr: np.ndarray, min_score: float) -> np.ndarray:
@@ -257,34 +266,66 @@ class LocalAgeProvider:
             return None
         return cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)
 
-    def estimate(self, rgb: np.ndarray, person: PersonCandidate) -> AgeEstimate | None:
-        face_crop = None
-        if person.face_box is not None:
-            x, y, width, height = person.face_box
-            face_crop = cv2.cvtColor(rgb[y : y + height, x : x + width], cv2.COLOR_RGB2BGR)
-        body_crop = self._body_crop(rgb, person)
-        if face_crop is None and body_crop is None:
-            return None
-        mode = InferenceMode.FACE_BODY
-        if face_crop is None:
-            mode = InferenceMode.BODY_ONLY
-        elif body_crop is None:
-            mode = InferenceMode.FACE_ONLY
-        return AgeEstimate(self._infer(face_crop, body_crop), mode)
+    def estimate_batch(
+        self, rgb: np.ndarray, persons: list[PersonCandidate]
+    ) -> list[AgeEstimate | None]:
+        if len(persons) > AGE_BATCH_SIZE:
+            raise ValueError("Age batch size is outside the bounded inference capacity")
+        results: list[AgeEstimate | None] = [None] * len(persons)
+        face_inputs = []
+        body_inputs = []
+        usable = []
+        modes = []
+        for index, person in enumerate(persons):
+            face_crop = None
+            if person.face_box is not None:
+                x, y, width, height = person.face_box
+                face_crop = cv2.cvtColor(rgb[y : y + height, x : x + width], cv2.COLOR_RGB2BGR)
+            body_crop = self._body_crop(rgb, person)
+            if face_crop is None and body_crop is None:
+                continue
+            mode = InferenceMode.FACE_BODY
+            if face_crop is None:
+                mode = InferenceMode.BODY_ONLY
+            elif body_crop is None:
+                mode = InferenceMode.FACE_ONLY
+            face_inputs.append(self._processor(images=[face_crop])["pixel_values"])
+            body_inputs.append(self._processor(images=[body_crop])["pixel_values"])
+            del face_crop, body_crop
+            usable.append(index)
+            modes.append(mode)
+        if usable:
+            ages = self._forward_age_batch(
+                self._torch.cat(face_inputs), self._torch.cat(body_inputs), len(usable)
+            )
+            for index, age, mode in zip(usable, ages, modes, strict=True):
+                results[index] = AgeEstimate(age, mode)
+        return results
 
-    def _infer(self, face_crop: np.ndarray | None, body_crop: np.ndarray | None) -> float:
-        face_input = self._processor(images=[face_crop])["pixel_values"]
-        body_input = self._processor(images=[body_crop])["pixel_values"]
+    def _infer_batch(
+        self,
+        face_crops: list[np.ndarray | None],
+        body_crops: list[np.ndarray | None],
+    ) -> list[float]:
+        count = len(face_crops)
+        if not 1 <= count <= AGE_BATCH_SIZE or len(body_crops) != count:
+            raise ValueError("Invalid age inference batch")
+        face_input = self._processor(images=face_crops)["pixel_values"]
+        body_input = self._processor(images=body_crops)["pixel_values"]
+        return self._forward_age_batch(face_input, body_input, count)
+
+    def _forward_age_batch(self, face_input, body_input, count: int) -> list[float]:
+        face_input = face_input.contiguous(memory_format=self._torch.channels_last)
+        body_input = body_input.contiguous(memory_format=self._torch.channels_last)
         with self._torch.inference_mode():
             output = self._age(faces_input=face_input, body_input=body_input)
-        return validate_age_output(output.age_output.detach().cpu().numpy())
+        return validate_age_outputs(output.age_output.detach().cpu().numpy(), count)
 
 
-def validate_age_output(raw: np.ndarray) -> float:
+def validate_age_outputs(raw: np.ndarray, batch_size: int) -> list[float]:
     values = np.asarray(raw)
-    if values.shape != (1, 1) or not np.isfinite(values).all():
+    if values.shape != (batch_size, 1) or not np.isfinite(values).all():
         raise ValueError("Invalid MiVOLO v2 age output")
-    age = float(values[0, 0])
-    if not 0 <= age <= 122:
+    if not ((values >= 0) & (values <= 122)).all():
         raise ValueError("MiVOLO v2 age output is outside its supported range")
-    return age
+    return [float(age) for age in values[:, 0]]

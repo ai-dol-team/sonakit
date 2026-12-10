@@ -1,12 +1,45 @@
-# 人物年龄筛查标注评测
+# 人物年龄估计工程与标注评测
 
-评测复用生产解码、YOLO 检测、官方人物关联和 MiVOLO 多模态估龄。业务年龄边界
-来自 `Settings.minor_age_threshold`，代码默认 18，当前 Compose 配置为 15。
-预测和真实年龄标签均以生效边界计算指标，比较前不对估龄四舍五入。
+公开接口契约见 README 的“图片人物年龄估计”。本文供部署与离线评测使用。
+
+## 模型与推理配置
+
+生产链路使用固定 YOLOv8x person/face 和官方 MiVOLO v2。检测框经一对一人物关联，
+人脸和人体属于同一人物时合并。估龄使用可用的人脸、人体或联合输入。
+检测默认分数为 0.4，人脸面积比例门槛为 1.5%，人体面积比例门槛为 10%。
+人物的任一检测对象达到门槛即可参与估龄，小目标仍返回位置及空年龄。
+人体裁剪短边不足 50px 或屏蔽遮挡后可用比例不足 0.4 时无法用于估龄。
+
+`SONAKIT_AGE_ESTIMATION_CONFIG_PATH` 指向启动时加载的 JSON 文件，字段为
+`min_detection_score`、`min_face_area_ratio`、`min_person_area_ratio`。
+`SONAKIT_AGE_MODEL_DIR` 可指定经固定清单校验的本地模型目录。
+服务内部记录模型和配置摘要供评测追溯。每张图片最多关联 256 个检测对象、
+估计 32 个符合范围的人物，超限返回 `422/age_estimation_limit_exceeded`。
+
+HTTP 推理按检测和估龄分阶段申请资源。检测结束后只保留 RGB 像素预算并释放 CPU，
+估龄每批最多 2 人，根据剩余内存自动缩小到 1 人。每批估龄工作区按每人 128 MiB
+预留，并单独计入裁剪临时缓冲。批次之间重新排队，保留 FIFO 和有界插队规则。
+截止时间判断同时考虑当前批次和整张图剩余人物工作量，实际耗时学习只统计当前批次。
+
+模型权重及输入使用 `channels_last` 内存布局，保持官方预处理、FP32 和缺失模态表示。
+每个人物的原始裁剪立即转为固定尺寸张量，原始裁剪在处理下一人前释放。
+断连后等待正在运行的批次退出，再停止后续批次并释放预算。
+
+```bash
+uv sync --python 3.11 --frozen --all-groups
+uv run python scripts/download_age_models.py
+uv run --group model-export python scripts/export_age_detector.py \
+  --directory src/sonakit/capabilities/image_age_estimation/assets \
+  --manifest src/sonakit/capabilities/image_age_estimation/assets/manifest.json
+```
+
+Docker 自动下载并核验固定权重，在断网步骤导出动态 ONNX 并校验摘要。
+运行时通过固定源码、本地 Safetensors 和严格参数匹配加载模型。
+模型、处理器及源码的大小、SHA-256 和来源见资产 manifest。
 
 ## 标注与数据分区
 
-UTF-8 JSONL 每行描述一张照片，示例中的身份和年龄仅为格式占位：
+UTF-8 JSONL 每行描述一张照片，示例中的身份和年龄仅为格式占位。
 
 ```json
 {"image":"calibration/one.jpg","split":"calibration","people":[{"identity":"p001","age":14,"box":[96,120,54,62],"conditions":{"lighting":"dim","occlusion":"none"}}],"groups":{"device":"ios"}}
@@ -14,45 +47,36 @@ UTF-8 JSONL 每行描述一张照片，示例中的身份和年龄仅为格式�
 ```
 
 `image` 相对标注文件目录解析。`people` 列出全部人物，填写拍摄时真实年龄及稳定匿名
-身份；年龄未知填 `null`。`box` 为方向校正后原图人脸框 `[x,y,width,height]`，人脸
-不可见时填 `null`，人物仍进入整图风险评测。主体外的小人物也不能从真实标签中删除，
-以便量化面积范围过滤带来的整图漏检。
+身份，年龄未知填 `null`。评测标签的 `box` 使用方向校正后原图的人脸像素框
+`[x,y,width,height]`，人脸不可见时填 `null`。主体外的小人物也进入标注。
+该标注框与公开接口归一化人物框具有不同用途。
 
-按人物及共同出现的照片划分 `calibration` 和 `holdout`；脚本检查共享身份和相同图片
-字节，人工还应隔离连拍、转码及裁剪版本。覆盖生效年龄界线两侧、单人及多人、
-纯人体、遮挡、小目标、曝光与不同设备，并记录每组独立身份数。
+按人物及共同出现的照片划分 `calibration` 和 `holdout`，脚本检查共享身份及相同图片
+字节。人工还应隔离连拍、转码及裁剪版本。覆盖不同年龄段、单人及多人、纯人体、
+遮挡、小目标、曝光与设备，并记录每组独立身份数。
 
-## 评测命令
+## 评测命令与指标
 
 ```bash
-SONAKIT_MINOR_AGE_THRESHOLD=15 uv run python scripts/evaluate_age.py labels.jsonl --split calibration > baseline.json
-SONAKIT_MINOR_AGE_THRESHOLD=15 uv run python scripts/evaluate_age.py labels.jsonl --split holdout \
+uv run python scripts/evaluate_age.py labels.jsonl --split calibration > baseline.json
+uv run python scripts/evaluate_age.py labels.jsonl --split holdout \
   --calibration-report baseline.json > holdout.json
 ```
 
-默认检测范围为 `min_detection_score=0.4`、`min_face_area_ratio=0.015`、
-`min_person_area_ratio=0.1`。`--policy` 可指定这三个检测范围字段；年龄边界只来自
-服务配置，不接受旧的质量门槛或双年龄阈值。
-
-先确定漏检、误报、检测召回、零评估比例及性能验收标准，再冻结检测策略。在独立测试集
-验证已冻结策略；按验收数据调整策略后，应重新准备独立验收集。选定报告通过数据集及
-评测契约摘要绑定，契约包括模型、检测范围、生效年龄界线、资源预算和指标定义。
-
-## 指标口径
+`--policy` 可指定检测范围配置。先确定年龄误差、检测召回、估龄覆盖和性能验收标准，
+再冻结配置并使用独立测试集验证。选定报告绑定数据集、模型、配置、预算及指标摘要。
 
 | 指标 | 定义 |
 | --- | --- |
-| `underage_false_pass` | 含已知低于生效年龄边界人物的图片中，成功返回 `has_suspected_minor=false` 的比例；包括零评估返回 |
-| `adult_false_block` | 所有人均已知达到年龄边界的图片中，成功返回 `true` 的比例 |
-| `adult_not_cleared` | 上述图片中返回 `true` 或发生请求错误的比例 |
-| `request_failure` | 所有图片中的输入、资源、推理和超时错误比例 |
-| `zero_evaluated_person` | 所有图片中成功返回但评估人数为零的比例，单独于请求错误统计 |
-| `screening_completed` | 成功取得完整两态响应的比例，不等同于所有真实人物都被检出或评估 |
-| 人脸检测召回 | 对全部检出的人物人脸框与可见标注框进行一对一匹配，IoU 至少 0.50；跳过估龄的人脸仍参与检测召回统计 |
-| 人脸匹配后的估龄覆盖 | 已匹配人脸是否实际取得人物估龄，按短边尺寸和人物拍摄条件分组 |
-| 跳过原因 | 汇总 `below_area_threshold` 和 `no_usable_crop` |
+| `mae_years` | 一对一匹配成功且具有真实年龄和估计年龄的人物，年龄绝对误差的均值 |
+| `absolute_error_p90_years` | 上述人物年龄绝对误差的第 90 百分位 |
+| `request_failure` | 所有图片中的请求错误比例 |
+| `zero_evaluated_person` | 所有图片中成功返回但估龄人数为零的比例 |
+| `estimation_completed` | 请求处理完成的比例 |
+| 人脸检测召回 | 全部检出人脸与可见标注框一对一匹配，IoU 至少 0.50 |
+| 匹配后估龄覆盖 | 已匹配人脸实际取得人物估龄的比例，按尺寸与拍摄条件分组 |
+| 跳过原因 | 内部汇总面积门槛与无可用裁剪的情况 |
 
-整图风险按全部真实人物标签计算，不因系统过滤小目标而缩减分母。纯人体估龄参与整图
-判定，人脸召回不统计不存在的人脸框。报告同时包含定位误差、重复框、未匹配框、
-处理延迟及身份连通分量的保守 95% 区间。没有实岁标签的素材只用于分布与功能回归，
-不能宣称年龄准确率。
+误差指标同时报告参与统计的人数，覆盖率与召回率包含跳过目标。
+当前标签通过人脸框匹配，纯人体人物的估龄误差仍需补充人体标注及评测。
+无拍摄时真实年龄的素材用于功能回归及输出分布检查。
