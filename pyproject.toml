@@ -7,7 +7,7 @@ name = "sonakit"
 version = "0.1.0"
 description = "API-first reusable media capabilities for web applications"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.13"
 dependencies = [
   "fastapi>=0.123,<1",
   "fonttools>=4.63,<5",
@@ -17,10 +17,13 @@ dependencies = [
   "opencv-python-headless>=4.13,<5",
   "pillow>=12,<13",
   "pydantic-settings>=2.12,<3",
-  "python-multipart>=0.0.20,<1",
+  "python-multipart==0.0.32",
   "qrcode[pil]>=8.2,<9",
   "regex>=2025.11,<2027",
   "structlog>=25.5,<26",
+  "sonakit-mivolo-runtime==2.0.0",
+  "torch==2.5.1",
+  "torchvision==0.20.1",
   "uvicorn[standard]>=0.38,<1",
 ]
 
@@ -35,7 +38,11 @@ dev = [
 packages = ["src/sonakit"]
 
 [tool.hatch.build]
-artifacts = ["src/sonakit/capabilities/image_nudity/assets/640m.onnx"]
+artifacts = [
+  "src/sonakit/capabilities/image_nudity/assets/640m.onnx",
+  "src/sonakit/capabilities/image_age/assets/*.onnx",
+  "src/sonakit/capabilities/image_age/assets/*.safetensors",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -44,6 +51,17 @@ addopts = "-q"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+extend-exclude = ["vendor/mivolo-runtime/mivolo", "vendor/mivolo-runtime/mivolo_v2"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.uv.sources]
+sonakit-mivolo-runtime = { path = "vendor/mivolo-runtime" }
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

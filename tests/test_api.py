@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from sonakit.app import app
+from sonakit.capabilities.image_age import service as age_service
 from sonakit.capabilities.image_nudity import service as nudity_service
 from sonakit.capabilities.video_thumbnail import service as video_thumbnail_service
 from sonakit.core.config import get_settings
@@ -17,6 +18,7 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
             return []
 
     monkeypatch.setattr(nudity_service, "_get_detector", lambda: EmptyDetector())
+    monkeypatch.setattr(age_service, "_get_provider", lambda: object())
     real_which = video_thumbnail_service.shutil.which
     monkeypatch.setattr(
         video_thumbnail_service.shutil,
@@ -49,6 +51,7 @@ def test_platform_health_and_capability_registry(client: TestClient) -> None:
         "image_compression",
         "image_conversion",
         "image_nudity",
+        "image_age",
         "qr_code",
         "video_thumbnail",
     }
@@ -160,6 +163,7 @@ def test_openapi_contains_all_public_endpoints(client: TestClient) -> None:
         "/api/v1/image/convert",
         "/api/v1/image/nudity/detect",
         "/api/v1/image/nudity/censor",
+        "/api/v1/image/age/detect",
         "/api/v1/qrcode/generate",
         "/api/v1/qrcode/recognize",
         "/api/v1/video/thumbnail",

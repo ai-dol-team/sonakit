@@ -1,0 +1,36 @@
+# Offline YuNet + official MiVOLO v2 bundle
+
+| Artifact | Source revision | License |
+| --- | --- | --- |
+| `face_detection_yunet_2023mar.onnx` | OpenCV Zoo `48b10fa505aeb51fbd127fc60a5c660040e823b7` | MIT, Shiqi Yu |
+| `model.safetensors`, `config.json`, `preprocessor_config.json` | `iitolstykh/mivolo_v2` `e8bdd8aec21ae468cbfe73b41f52550105ad8fbf` | CC-BY-NC-4.0 |
+| Official MiVOLO implementation | WildChlamydia/MiVOLO `37475e3f8818b5f22448003feec3e64b01bfb188` | Apache-2.0 |
+| Official HF model/config/processor classes | same HF v2 revision as weights | HF repository marked CC-BY-NC-4.0 |
+
+The authors of MiVOLO are Maksim Kuprashevich and Irina Tolstykh; retain attribution and
+license texts. Sources:
+
+- https://huggingface.co/iitolstykh/mivolo_v2
+- https://github.com/WildChlamydia/MiVOLO
+- https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet
+
+Commercial use of the v2 weights requires separate authorization. This implementation
+performs no paid procurement and makes no claim of existing commercial authorization.
+
+`manifest.json` pins every model/config artifact and official source file, including
+its original URL, size and SHA-256 hash. `scripts/download_age_models.py` verifies
+vendored sources and downloads weights only during preparation/build. Runtime verifies
+both installed sources and local weights before loading the model. No runtime downloads,
+unpinned remote code, monkey patches, source modifications or alternate-model fallbacks.
+The actual code is packaged in `vendor/mivolo-runtime`; see its README for provenance.
+
+The official processor accepts BGR rectangular face crops and preserves aspect ratio,
+letterboxes to 384x384 with black padding, converts BGR to RGB, rescales by 255 and applies
+ImageNet mean/std normalization in NCHW FP32. Face crops are not landmark-aligned.
+The official missing-body (`images=[None]`) processor path disables body assistance;
+no body crop is fabricated and the original six-channel architecture remains intact.
+
+The v2 age head outputs regression age, scaled by the official config as
+`raw_age * (max_age - min_age) + avg_age` (0, 122 and 61 respectively). SonaKit consumes
+`age_output` directly; it does not reinterpret gender scores or create minor probabilities.
+The fixed heuristic policy is uncalibrated and must be evaluated on business data.

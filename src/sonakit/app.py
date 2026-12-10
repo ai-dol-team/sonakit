@@ -58,6 +58,10 @@ app = FastAPI(
             "description": "Detect body regions and black out selected categories locally.",
         },
         {
+            "name": "Image Age",
+            "description": "Estimate minor risk in detected faces with local offline models.",
+        },
+        {
             "name": "QR Code",
             "description": "Generate PNG QR codes and recognize QR codes in images.",
         },

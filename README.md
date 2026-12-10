@@ -8,6 +8,7 @@ SonaKit 是一个通用能力服务平台。项目采用 API First 和单点能�
 - JPEG、PNG、WebP 图片压缩
 - JPEG、PNG、WebP 格式转换
 - 本地裸露部位检测与指定区域黑色遮挡
+- 本地多人脸年龄估计与未成年人风险三态检测
 - 二维码生成与识别
 - 远程视频 JPEG 封面抽帧
 
@@ -255,6 +256,170 @@ docker run --rm -p 62793:62793 \
 
 上游仓库的 [`LICENSE`](https://github.com/notAI-tech/NudeNet/blob/v3/LICENSE) 和 `LICENSE.md` 为 AGPL-3.0 文本，但 [`setup.py`](https://github.com/notAI-tech/NudeNet/blob/v3/setup.py) 标注 MIT。对外提供服务或分发镜像前，需要确认上游代码与模型权重的适用许可；不能仅根据包元数据认定其为 MIT。
 
+## 图片年龄检测
+
+`POST /api/v1/image/age/detect`，使用 `multipart/form-data` 上传 `file`，返回 JSON。
+固定使用 **YuNet + 官方 MiVOLO v2**，CPU FP32、本地离线、人脸输入模式。
+复用通用图片大小、格式、EXIF 方向和请求 ID 约束。只接收图片文件，不接收图片 URL。
+
+```bash
+curl --fail-with-body -X POST http://localhost:62793/api/v1/image/age/detect \
+  -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
+  -F 'file=@source.jpg'
+```
+
+响应示例（数值为说明用途）：
+
+```json
+{
+  "width": 640,
+  "height": 480,
+  "status": "unknown",
+  "age_threshold": 18,
+  "face_count": 1,
+  "analysis_complete": true,
+  "coverage": "detected_faces_only",
+  "inference_mode": "face_only",
+  "reasons": [],
+  "faces": [
+    {
+      "box": [120, 80, 100, 130],
+      "detection_score": 0.94,
+      "status": "unknown",
+      "reasons": ["age_uncertain"],
+      "estimated_age": 19.6
+    }
+  ],
+  "model_version": "yunet-2023mar+mivolo-v2-e8bdd8a-face-only-fp32",
+  "policy_version": "mivolo-v2-face-only-heuristic-v1-minor16-adult25-quality64",
+  "policy_calibrated": false
+}
+```
+
+### 结果与决策边界
+
+| `status` | 含义 |
+|---|---|
+| `minor_suspected` | 至少一张合格人脸的估计年龄低于 16 |
+| `no_minor_detected` | 已检出人脸均满足成年策略，且预定分析步骤完成 |
+| `unknown` | 无人脸、年龄临界、质量不足，或存在已知分析缺口 |
+
+任何一张合格人脸疑似未成年，整图优先返回 `minor_suspected`，即使还有未知人脸或分析不完整；
+否则有未知人脸或处理不完整即为 `unknown`。没有检测到人脸也是 `unknown`。
+`face_count` 是本次返回的人脸数，达到上限时不代表整图总人数。
+`analysis_complete` 仅说明预定步骤完成，不保证找到了所有人物。
+
+`box` 为 EXIF 方向修正后原图的 `[x,y,width,height]` 像素坐标。
+`detection_score` 只表示人脸检测分数。MiVOLO v2 输出单个回归年龄，
+`estimated_age` 不等于真实年龄，不提供年龄置信区间或已校准的未成年概率。
+质量不合格或未推理的人脸返回 `estimated_age=null`。
+
+固定启发式策略：估计年龄 `<16` 标记疑似未成年，`16 <= age <25` 进入灰区，
+`age >=25` 满足成年规则。这些门槛未经业务年龄数据校准，不能据此承诺漏放率。
+响应明确标记 `policy_calibrated=false`；自动放行前应使用有可靠年龄标签的独立业务样本
+校准并验收完整链路。修改策略时必须更新 `policy_version` 和回归测试。
+
+### 检测、质量与官方预处理
+
+- YuNet 2023mar 检测阈值 0.6，进入年龄推理的人脸分数至少为 0.8。
+  1024px 概览加原图重叠分块，跨分块 NMS 去重后逐脸分析。
+- 质量门控：原图人脸短边至少 64px、双眼距离至少 20px、边界截断检查、
+  眼鼻关键点几何一致性检查（姿态代理指标）、64px 归一化图上的拉普拉斯清晰度和曝光检查。
+  不合格人脸返回 `unknown`，跳过年龄推理。
+- 官方 v2 使用矩形人脸裁剪，**不做人脸关键点对齐**。将原图裁剪转换成 BGR 传给
+  官方处理器，由其按比例缩放并黑色补边到 384×384，再执行 BGR→RGB、除以 255、
+  ImageNet mean `[0.485,0.456,0.406]` / std `[0.229,0.224,0.225]` 归一化及 NCHW FP32。
+- v2 权重是双路网络。人脸模式使用官方处理器的 `images=[None]` 缺失人体模态路径，
+  与官方 `use_persons=False` 的处理语义相同；没有人体裁剪或人体辅助推理，
+  不使用整图或人脸冒充人体。若以后启用人体辅助，需要真实人体检测和人脸—人体匹配。
+- 分块、总候选、人脸数量或时间预算用尽会设置 `analysis_complete=false` 和对应原因；
+  已知未分析部分不得触发成年放行。已经发现的疑似未成年结果仍保留。
+
+**覆盖缺口：**仅覆盖检出的人脸，没有人体覆盖检查、专用遮挡识别或活体检测。
+几何和清晰度等检查不能可靠识别全部口罩、遮挡、滤镜、屏摄或合成脸。
+关键点几何不是可靠的真实头姿估计，部分明显旋转仍可能未被识别；
+漏脸、背影、严重侧脸、小脸和分布外输入可能无法发现。
+`no_minor_detected` 不保证整图没有未成年人；年龄检测不验证身份。
+
+### 固定依赖、离线准备与部署
+
+使用 Python 3.11（依赖支持范围 3.11–3.12），核心版本按官方要求固定：
+`torch==2.5.1`、`torchvision==0.20.1`、`timm==0.8.13.dev0`、
+`transformers==4.51.0`、`accelerate==1.8.1`；全部依赖记录于 `uv.lock`。
+Linux 使用 PyTorch 官方 CPU wheel 索引，避免默认安装 CUDA 运行库。
+
+官方推理所需源文件按固定 revision 原样保存在 `vendor/mivolo-runtime`，
+通过独立的本地源码包正常安装。包元数据由本项目维护，上游实现文件不修改。
+不安装无关的 YOLO 检测/跟踪依赖；运行时无 monkey patch、第三方包修改、伪造模块或模型回退。
+HF 模型类通过静态 import 使用，不调用 `AutoModel` 或 `trust_remote_code=True`。
+模型配置、处理器配置、Safetensors 权重与源码均校验固定 SHA-256；权重加载时强制
+`local_files_only=True`、`use_safetensors=True`，任何缺失/多余/不匹配的参数都会使启动失败。
+
+```bash
+uv sync --python 3.11 --frozen --all-groups
+uv run python scripts/download_nudity_model.py
+uv run python scripts/download_age_models.py
+uv run uvicorn sonakit.app:app --host 0.0.0.0 --port 62793
+```
+
+MiVOLO v2 权重 revision 为 `e8bdd8aec21ae468cbfe73b41f52550105ad8fbf`，
+MiVOLO 代码 revision 为 `37475e3f8818b5f22448003feec3e64b01bfb188`。
+年龄检测权重和配置约 115.3 MB，在准备/构建阶段下载，校验完成后原子替换。
+模型二进制不提交 Git，Docker 模型阶段会准备并打包；重启容器不需要联网。
+代码在 Git 中固定，准备阶段和运行时均验证其完整性。
+
+```bash
+docker build -t sonakit:local .
+docker run --rm -p 62793:62793 sonakit:local
+```
+
+Docker 镜像设置 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1` 和禁用 HF telemetry。
+所有人脸检测、质量检查和年龄估计在本地执行，不把图片发送到第三方或云端 API。
+年龄接口在读取上传内容前取得并发名额，使用公开 multipart 解析器 API 在内存流式解析，
+不使用默认 UploadFile 临时文件。只允许一个 `file` 字段，文件最多 20 MiB，额外 multipart
+开销最多 64 KiB，单个 part 的原始头部最多 8 KiB。上传默认 30 秒超时，返回
+`408 / age_upload_timeout` 并释放名额；推理过程中不把图片、裁剪或年龄写入应用日志或持久化文件。
+如需挂载同一组固定权重，可设置 `SONAKIT_AGE_MODEL_DIR=/models/age`；目录内仍必须通过
+相同清单校验。默认每个 worker 加载一套模型并预热，最多同时执行 1 个年龄请求。
+
+队列超时返回 `503 / age_busy`；运行时不可用返回 `503 / age_unavailable`；
+推理异常或无效输出返回 `503 / age_inference_failed`。故障不返回成功的空检测。
+`SONAKIT_AGE_PROCESSING_TIMEOUT_SECONDS` 是步骤间检查的协作式预算，不硬中止
+已开始的原生推理，不保证请求恰在该秒数内结束。请求取消后也会等待正在执行的工作释放容量。
+
+### 许可与验证范围
+
+YuNet 为 MIT；MiVOLO 仓库代码为 Apache-2.0；官方 HF v2 仓库/权重标注
+**CC-BY-NC-4.0**，商用需另获授权。当前开发选型不代表已获得商业授权，也未进行付费采购。
+保留作者归属和许可证，详见
+[`image_age/assets/README.md`](src/sonakit/capabilities/image_age/assets/README.md) 与
+[`vendor/mivolo-runtime/README.md`](vendor/mivolo-runtime/README.md)。
+
+`uv run pytest tests/test_image_age.py tests/test_age_model_download.py` 包括契约/逻辑测试、
+官方预处理数值验证、源码完整性与下载校验，以及真实模型的断网冒烟测试。
+未准备真实权重时，真实模型测试会明确跳过；发布前必须准备并确认该测试实际执行。
+NASA 公共领域示例仅验证检测和真实模型链路，不验证真实年龄或未成年人准确率。
+
+完整 Docker 黑盒测试使用镜像内的真实模型与生产 Gunicorn 启动方式，容器禁用外网、
+根文件系统只读，仅 `/tmp` 使用内存文件系统；测试脚本与示例图只读挂载。
+
+```bash
+docker build -t sonakit:mivolo-v2 .
+docker run --rm --network none --read-only \
+  --tmpfs /tmp:rw,nosuid,noexec,size=128m \
+  --mount type=bind,src="$(pwd)/scripts/test_age_docker.py",dst=/test_age_docker.py,readonly \
+  --mount type=bind,src="$(pwd)/tests/fixtures/age/astronaut.png",dst=/astronaut.png,readonly \
+  sonakit:mivolo-v2 python /test_age_docker.py --fixture /astronaut.png
+docker run --rm --network none --read-only \
+  --tmpfs /tmp:rw,nosuid,noexec,size=128m \
+  --mount type=bind,src="$(pwd)/scripts/test_docker_regression.py",dst=/test_docker_regression.py,readonly \
+  sonakit:mivolo-v2 python /test_docker_regression.py --start-server
+```
+
+尚未完成业务年龄数据集评测，未验证未成年人整图漏放率、成年人误拦截率、不同人群偏差和
+生产机器上的 P95 延迟。上线前应按身份划分独立测试集，重点评估 13–17 岁、18–25 岁、
+多人图、小脸和不同拍摄条件，并连同 `unknown` 比例、覆盖率和置信区间报告结果。
+
 ## 二维码生成
 
 `POST /api/v1/qrcode/generate`，请求类型为 `application/json`，返回 PNG。
@@ -347,6 +512,13 @@ curl -X POST http://localhost:62793/api/v1/video/thumbnail \
 | `SONAKIT_NUDITY_QUEUE_TIMEOUT_SECONDS` | `5`，范围 `0.1`-`60`，仅等待处理名额 |
 | `SONAKIT_NUDITY_MODEL_PATH` | 未设置，使用应用包内 `640m` 模型 |
 | `SONAKIT_NUDITY_INFERENCE_RESOLUTION` | `640`；自定义模型可选 `320`，须与权重匹配 |
+| `SONAKIT_AGE_MODEL_DIR` | 未设置，使用包内固定模型；指定目录仍校验相同清单 |
+| `SONAKIT_AGE_CONCURRENCY` | `1`，范围 `1`–`8`，每个 worker 独立额度 |
+| `SONAKIT_AGE_QUEUE_TIMEOUT_SECONDS` | `5`，范围 `0.1`–`60` |
+| `SONAKIT_AGE_UPLOAD_TIMEOUT_SECONDS` | `30`，范围 `0.1`–`120`，超时返回 408 |
+| `SONAKIT_AGE_PROCESSING_TIMEOUT_SECONDS` | `15`，范围 `0.1`–`120`，协作式推理预算 |
+| `SONAKIT_AGE_MAX_FACES` | `32`，范围 `1`–`128`，超限进入不完整分析 |
+| `SONAKIT_AGE_MAX_TILES` | `16`，范围 `1`–`64`，不含一张概览图 |
 | `SONAKIT_VIDEO_THUMBNAIL_CONCURRENCY` | `2` |
 | `SONAKIT_VIDEO_THUMBNAIL_MAX_DURATION_SECONDS` | `1800` |
 | `SONAKIT_VIDEO_THUMBNAIL_MAX_OUTPUT_WIDTH` | `1080` |

@@ -1,0 +1,88 @@
+{
+  "model_version": "yunet-2023mar+mivolo-v2-e8bdd8a-face-only-fp32",
+  "artifacts": {
+    "face_detection_yunet_2023mar.onnx": {
+      "url": "https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+      "size": 232589,
+      "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+      "license": "MIT"
+    },
+    "config.json": {
+      "url": "https://huggingface.co/iitolstykh/mivolo_v2/resolve/e8bdd8aec21ae468cbfe73b41f52550105ad8fbf/config.json",
+      "size": 924,
+      "sha256": "aa273722873361e4e77b0cea20d02311eb5bf39e521d8a09c66a5365d4ec4e9c",
+      "license": "CC-BY-NC-4.0"
+    },
+    "preprocessor_config.json": {
+      "url": "https://huggingface.co/iitolstykh/mivolo_v2/resolve/e8bdd8aec21ae468cbfe73b41f52550105ad8fbf/preprocessor_config.json",
+      "size": 96,
+      "sha256": "e89b04cf5516faf28a434f5ee098281ef5d0e52c942b5d85b240bf89be32c567",
+      "license": "CC-BY-NC-4.0"
+    },
+    "model.safetensors": {
+      "url": "https://huggingface.co/iitolstykh/mivolo_v2/resolve/e8bdd8aec21ae468cbfe73b41f52550105ad8fbf/model.safetensors",
+      "size": 115078528,
+      "sha256": "96efb47051c038ebeec74b73b4253c5fd000433e5afcab7deee0bd8f3fa7bf18",
+      "license": "CC-BY-NC-4.0"
+    }
+  },
+  "source_artifacts": {
+    "mivolo/__init__.py": {
+      "url": "https://raw.githubusercontent.com/WildChlamydia/MiVOLO/37475e3f8818b5f22448003feec3e64b01bfb188/mivolo/__init__.py",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "mivolo/model/__init__.py": {
+      "url": "https://raw.githubusercontent.com/WildChlamydia/MiVOLO/37475e3f8818b5f22448003feec3e64b01bfb188/mivolo/model/__init__.py",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "mivolo/data/__init__.py": {
+      "url": "https://raw.githubusercontent.com/WildChlamydia/MiVOLO/37475e3f8818b5f22448003feec3e64b01bfb188/mivolo/data/__init__.py",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "mivolo/model/create_timm_model.py": {
+      "url": "https://raw.githubusercontent.com/WildChlamydia/MiVOLO/37475e3f8818b5f22448003feec3e64b01bfb188/mivolo/model/create_timm_model.py",
+      "size": 4353,
+      "sha256": "ba6186ea436cfb359d56ae92a5b8c330c9092b4e9ac3a279a7e18f85c46d9999"
+    },
+    "mivolo/model/mivolo_model.py": {
+      "url": "https://raw.githubusercontent.com/WildChlamydia/MiVOLO/37475e3f8818b5f22448003feec3e64b01bfb188/mivolo/model/mivolo_model.py",
+      "size": 13301,
+      "sha256": "1ffe5743d91b2a4519a6d2ff9e45af931472c1521b9cc2b64b492e0ade97111a"
+    },
+    "mivolo/model/cross_bottleneck_attn.py": {
+      "url": "https://raw.githubusercontent.com/WildChlamydia/MiVOLO/37475e3f8818b5f22448003feec3e64b01bfb188/mivolo/model/cross_bottleneck_attn.py",
+      "size": 4122,
+      "sha256": "0059a50fae8155a5f6675b318973139495629593666710a7f24c60f324aafa5d"
+    },
+    "mivolo/data/misc.py": {
+      "url": "https://raw.githubusercontent.com/WildChlamydia/MiVOLO/37475e3f8818b5f22448003feec3e64b01bfb188/mivolo/data/misc.py",
+      "size": 8646,
+      "sha256": "70ce8fca4fe0633a5b6bb02115a204ff997f358d59baefac4fd68b8c6d7269cf"
+    },
+    "mivolo_v2/configuration_mivolo.py": {
+      "url": "https://huggingface.co/iitolstykh/mivolo_v2/resolve/e8bdd8aec21ae468cbfe73b41f52550105ad8fbf/configuration_mivolo.py",
+      "size": 1462,
+      "sha256": "57f3d4192625d1d1d73c60ba8777de24a1a868455e90e889e68eeb84c4b14ff9"
+    },
+    "mivolo_v2/modeling_mivolo.py": {
+      "url": "https://huggingface.co/iitolstykh/mivolo_v2/resolve/e8bdd8aec21ae468cbfe73b41f52550105ad8fbf/modeling_mivolo.py",
+      "size": 5255,
+      "sha256": "051b3b83cc1829d1d646dde2a0d65b73847afb34841c27cf61dfbdd79c7c8f4b"
+    },
+    "mivolo_v2/mivolo_image_processor.py": {
+      "url": "https://huggingface.co/iitolstykh/mivolo_v2/resolve/e8bdd8aec21ae468cbfe73b41f52550105ad8fbf/mivolo_image_processor.py",
+      "size": 1513,
+      "sha256": "2e553f2b7f80223061f957e6d0ad6df009d5c5904b81836777701dce622d6311"
+    },
+    "mivolo_v2/__init__.py": {
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "origin": "SonaKit package namespace; empty, no implementation code"
+    }
+  },
+  "hf_revision": "e8bdd8aec21ae468cbfe73b41f52550105ad8fbf",
+  "mivolo_revision": "37475e3f8818b5f22448003feec3e64b01bfb188"
+}
