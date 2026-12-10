@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from sonakit.capabilities.image_age.models import AgeDetectionResponse
+from sonakit.capabilities.image_minor_screening.models import MinorScreeningResponse
 
 BOX = (10, 10, 80, 80)
 
@@ -24,7 +24,7 @@ def example(evaluator, image, split, people, **groups):
 
 
 def response(status, boxes=(), *, complete=True):
-    return AgeDetectionResponse(
+    return MinorScreeningResponse(
         width=400,
         height=300,
         status=status,

@@ -20,7 +20,7 @@
 ## 校准与独立验收
 
 1. 预先确定整图未成年人误放率上限、成年人误拦与未知率上限，以及目标尺寸的人脸召回下限。明确 `unknown` 在实际业务中的动作。
-2. 在 `calibration` 上运行默认策略与预先选定的候选。候选 JSON 可设为 `{"min_face_side":64,"min_eye_distance":20,"minor_below":16,"adult_from":25}`，也可调整检测分数、眼鼻几何代理、清晰度与曝光门槛。记录各门槛导致的质量原因和整图未知率。当前几何代理覆盖眼鼻关系和画面截断，专用遮挡及真实头部姿态仍需验证。 [AgePolicy 定义](../src/sonakit/capabilities/image_age/models.py)
+2. 在 `calibration` 上运行默认策略与预先选定的候选。候选 JSON 可设为 `{"min_face_side":64,"min_eye_distance":20,"minor_below":16,"adult_from":25}`，也可调整检测分数、眼鼻几何代理、清晰度与曝光门槛。记录各门槛导致的质量原因和整图未知率。当前几何代理覆盖眼鼻关系和画面截断，专用遮挡及真实头部姿态仍需验证。 [AgePolicy 定义](../src/sonakit/capabilities/image_minor_screening/models.py)
 3. 选定候选后记录输出的 `policy_sha256`、`dataset_sha256`、模型版本和处理预算。在 `holdout` 上按预设标准一次验收，优先检查未成年人误放率的置信区间上界和分组样本量。若根据验收结果调整参数，另备身份独立的验收集。
 4. 使用离线报告评估候选。在目标部署上另跑 HTTP 和混合流量验收，再发布通过验收的策略版本。
 

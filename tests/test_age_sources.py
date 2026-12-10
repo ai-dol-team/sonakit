@@ -9,13 +9,13 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from sonakit.app import app
-from sonakit.capabilities.image_age import service
-from sonakit.capabilities.image_age.provider import FaceScan
-from sonakit.capabilities.image_age.remote import PublicResolver, validate_url
-from sonakit.capabilities.image_age.sources import decode_source
+from sonakit.capabilities.image_minor_screening import service
+from sonakit.capabilities.image_minor_screening.provider import FaceScan
+from sonakit.capabilities.image_minor_screening.remote import PublicResolver, validate_url
+from sonakit.capabilities.image_minor_screening.sources import decode_source
 from sonakit.core.errors import CapabilityError
 
-ENDPOINT = "/api/v1/image/age/detect"
+ENDPOINT = "/api/v1/image/minor/screen"
 
 
 @pytest.fixture
@@ -41,7 +41,7 @@ def client(monkeypatch):
 
 
 def test_normal_entrypoint_accepts_all_four_sources(client, photo, monkeypatch):
-    router = importlib.import_module("sonakit.capabilities.image_age.router")
+    router = importlib.import_module("sonakit.capabilities.image_minor_screening.router")
 
     async def fetch(url, maximum, timeout):
         assert url.raw_host in {"example.org", "www.python.org"}
@@ -163,7 +163,7 @@ def test_resolver_checks_the_actual_address_records(monkeypatch):
 def test_remote_download_checks_response_and_stream(
     monkeypatch, status, headers, length, chunks, expected
 ):
-    from sonakit.capabilities.image_age import remote
+    from sonakit.capabilities.image_minor_screening import remote
 
     class Response:
         content_length = length
@@ -214,7 +214,7 @@ def test_remote_download_checks_response_and_stream(
 def test_download_capacity_timeout_and_recovery(monkeypatch, photo):
     import httpx
 
-    router = importlib.import_module("sonakit.capabilities.image_age.router")
+    router = importlib.import_module("sonakit.capabilities.image_minor_screening.router")
     monkeypatch.setattr(service._settings, "image_request_timeout_seconds", 0.4)
 
     class Backend:

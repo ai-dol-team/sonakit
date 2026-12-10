@@ -6,7 +6,7 @@ import anyio
 import pytest
 from starlette.requests import Request
 
-from sonakit.capabilities.image_age.upload import (
+from sonakit.capabilities.image_minor_screening.upload import (
     MULTIPART_OVERHEAD_BYTES,
     PART_HEADER_BYTES,
     read_image_upload,

@@ -43,8 +43,8 @@ packages = ["src/sonakit"]
 [tool.hatch.build]
 artifacts = [
   "src/sonakit/capabilities/image_nudity/assets/640m.onnx",
-  "src/sonakit/capabilities/image_age/assets/*.onnx",
-  "src/sonakit/capabilities/image_age/assets/*.safetensors",
+  "src/sonakit/capabilities/image_minor_screening/assets/*.onnx",
+  "src/sonakit/capabilities/image_minor_screening/assets/*.safetensors",
 ]
 
 [tool.pytest.ini_options]

@@ -1,4 +1,4 @@
-"""Transport decoding for the age endpoint. All transports produce one encoded photo."""
+"""Decode one encoded photo from a minor screening request."""
 
 from __future__ import annotations
 

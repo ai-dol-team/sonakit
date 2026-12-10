@@ -1,4 +1,4 @@
-"""Run real age API black-box checks inside a network-isolated production container.
+"""Test the minor screening API inside a network-isolated production container.
 
 Mount this file and tests/fixtures/age/astronaut.png read-only into the container.
 Only the Python standard library and the production Pillow dependency are required.
@@ -24,7 +24,7 @@ from uuid import uuid4
 from PIL import Image, ImageFilter
 
 REQUEST_ID = "4bf92f35-77b3-4daa-b3ce-929d0e0e4736"
-ENDPOINT = "/api/v1/image/age/detect"
+ENDPOINT = "/api/v1/image/minor/screen"
 STATUSES = {"minor_suspected", "no_minor_detected", "unknown"}
 
 
@@ -255,7 +255,7 @@ def run(fixture: Path):
         [
             sys.executable,
             "-c",
-            "from sonakit.capabilities.image_age.service "
+            "from sonakit.capabilities.image_minor_screening.service "
             "import validate_runtime; validate_runtime()",
         ],
         env=environment,

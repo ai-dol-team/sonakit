@@ -25,7 +25,7 @@ def test_io_and_cpu_share_memory_without_holding_each_others_cpu():
     async def exercise():
         scheduler = Scheduler(Monitor())
         async with scheduler.stage("upload", memory=8 * MIB, connections=1, fds=1) as ingress:
-            async with scheduler.stage("image_age", memory=128 * MIB, cpu=1):
+            async with scheduler.stage("image_minor_screening", memory=128 * MIB, cpu=1):
                 assert len(scheduler._active) == 2
             ingress.reduce(connections=0, fds=0, memory=4 * MIB)
         assert not scheduler._active
@@ -38,7 +38,7 @@ def test_retained_input_does_not_postpone_impossible_memory_rejection():
         scheduler = Scheduler(Monitor(memory=500))
         async with scheduler.stage("upload", memory=MIB) as upstream:
             with pytest.raises(CapabilityError) as exc:
-                async with scheduler.stage("image_age", cpu=1, memory=510 * MIB):
+                async with scheduler.stage("image_minor_screening", cpu=1, memory=510 * MIB):
                     pytest.fail("Job exceeded the whole replica memory limit")
             assert exc.value.reason == "decode_memory"
             assert upstream.active
@@ -52,7 +52,9 @@ def test_deadline_prediction_avoids_allocating_resources():
         scheduler = Scheduler(Monitor())
         async with scheduler.stage("active", cpu=1):
             with pytest.raises(CapabilityError) as exc:
-                async with scheduler.stage("image_age", cpu=1, deadline=monotonic() + 0.1):
+                async with scheduler.stage(
+                    "image_minor_screening", cpu=1, deadline=monotonic() + 0.1
+                ):
                     pytest.fail("Job missed the prediction")
             assert exc.value.reason == "deadline_prediction"
         assert not scheduler._active and not scheduler._waiting
@@ -64,7 +66,7 @@ def test_idle_stage_rejects_when_predicted_to_miss_deadline():
     async def exercise():
         scheduler = Scheduler(Monitor())
         with pytest.raises(CapabilityError) as exc:
-            async with scheduler.stage("image_age", cpu=1, deadline=monotonic() + 0.1):
+            async with scheduler.stage("image_minor_screening", cpu=1, deadline=monotonic() + 0.1):
                 pytest.fail("Job with insufficient remaining time started")
         assert exc.value.reason == "deadline_prediction"
         assert not scheduler._active
@@ -144,7 +146,7 @@ def test_queue_cancel_and_compute_release():
                     pytest.fail("Pending job ran after cancellation")
 
         async with anyio.create_task_group() as tasks:
-            async with scheduler.stage("image_age", cpu=1):
+            async with scheduler.stage("image_minor_screening", cpu=1):
                 tasks.start_soon(pending)
                 await wait_all_tasks_blocked()
                 assert len(scheduler._waiting) == 1
@@ -169,7 +171,10 @@ def test_admission_grows_with_demand_and_contracts_on_resource_pressure():
                 async with scheduler.stage("nudity_detect", cpu=1):
                     await anyio.sleep_forever()
 
-        async with anyio.create_task_group() as tasks, scheduler.stage("image_age", cpu=1):
+        async with (
+            anyio.create_task_group() as tasks,
+            scheduler.stage("image_minor_screening", cpu=1),
+        ):
             tasks.start_soon(pending)
             await wait_all_tasks_blocked()
             sampled_at = scheduler.sample_time + 2
@@ -178,7 +183,7 @@ def test_admission_grows_with_demand_and_contracts_on_resource_pressure():
             monitor.current = replace(monitor.current, cpus=0.5, pressure=True, degraded=True)
             scheduler.refresh(sampled_at + 0.6)
             assert scheduler._target_cpu == 0.5
-            assert any(lease.job.kind == "image_age" for lease in scheduler._active)
+            assert any(lease.job.kind == "image_minor_screening" for lease in scheduler._active)
             scope.cancel()
 
     anyio.run(exercise)

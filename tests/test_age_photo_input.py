@@ -6,9 +6,13 @@ import pillow_heif
 import pytest
 from PIL import Image, ImageCms, ImageDraw
 
-from sonakit.capabilities.image_age import provider, service
-from sonakit.capabilities.image_age.models import AgeReason
-from sonakit.capabilities.image_age.provider import FaceScan, LocalAgeProvider, detection_tiles
+from sonakit.capabilities.image_minor_screening import provider, service
+from sonakit.capabilities.image_minor_screening.models import MinorScreeningReason
+from sonakit.capabilities.image_minor_screening.provider import (
+    FaceScan,
+    LocalAgeProvider,
+    detection_tiles,
+)
 from sonakit.core.errors import ImageTooLargeError, InvalidImageError, UnsupportedImageFormatError
 from sonakit.media.images import AGE_PHOTO_FORMATS, decode_image, flatten_alpha, prepare_image
 
@@ -129,7 +133,7 @@ def test_empty_native_detection_that_returns_late_is_incomplete(monkeypatch):
     result = runtime.scan(
         np.zeros((32, 32, 3), np.uint8), max_faces=1, max_tiles=1, deadline=deadline
     )
-    assert result.faces == [] and result.reasons == [AgeReason.TIME_LIMIT]
+    assert result.faces == [] and result.reasons == [MinorScreeningReason.TIME_LIMIT]
 
 
 def test_decode_time_counts_toward_processing_budget(monkeypatch):
@@ -149,10 +153,10 @@ def test_decode_time_counts_toward_processing_budget(monkeypatch):
 
     monkeypatch.setattr(service, "decode_image", slow)
     monkeypatch.setattr(service, "_get_provider", load_model)
-    result = service.detect_image(raw)
+    result = service.screen_image(raw)
     assert (result.width, result.height) == image.size
     assert not result.analysis_complete and result.status == "unknown"
-    assert AgeReason.TIME_LIMIT in result.reasons
+    assert MinorScreeningReason.TIME_LIMIT in result.reasons
 
 
 def test_age_model_input_preserves_16_bit_grayscale_range(monkeypatch):
@@ -168,7 +172,7 @@ def test_age_model_input_preserves_16_bit_grayscale_range(monkeypatch):
             return FaceScan([], [])
 
     monkeypatch.setattr(service, "_get_provider", Backend)
-    assert service.detect_image(output.getvalue()).analysis_complete
+    assert service.screen_image(output.getvalue()).analysis_complete
 
 
 def test_cross_tile_nms_prefers_intact_face(monkeypatch):

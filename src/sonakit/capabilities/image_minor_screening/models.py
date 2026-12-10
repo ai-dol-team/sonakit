@@ -35,13 +35,13 @@ class AgePolicy(BaseModel):
 DEFAULT_POLICY = AgePolicy()
 
 
-class AgeStatus(StrEnum):
+class MinorScreeningStatus(StrEnum):
     MINOR_SUSPECTED = "minor_suspected"
     NO_MINOR_DETECTED = "no_minor_detected"
     UNKNOWN = "unknown"
 
 
-class AgeReason(StrEnum):
+class MinorScreeningReason(StrEnum):
     NO_FACE = "no_face_detected"
     LOW_SCORE = "face_confidence_low"
     SMALL = "face_too_small"
@@ -61,13 +61,13 @@ Pixel = Annotated[int, Field(ge=0)]
 Side = Annotated[int, Field(gt=0)]
 
 
-class AgeFace(BaseModel):
+class FaceScreeningResult(BaseModel):
     box: tuple[Pixel, Pixel, Side, Side] = Field(
         description="[x, y, width, height] in orientation-corrected original-image pixels."
     )
     detection_score: float = Field(ge=0, le=1, description="Face detection confidence only.")
-    status: AgeStatus
-    reasons: list[AgeReason]
+    status: MinorScreeningStatus
+    reasons: list[MinorScreeningReason]
     estimated_age: float | None = Field(
         default=None,
         ge=0,
@@ -76,10 +76,10 @@ class AgeFace(BaseModel):
     )
 
 
-class AgeDetectionResponse(BaseModel):
+class MinorScreeningResponse(BaseModel):
     width: int = Field(gt=0)
     height: int = Field(gt=0)
-    status: AgeStatus
+    status: MinorScreeningStatus
     age_threshold: Literal[18] = 18
     face_count: int = Field(ge=0, description="Returned faces, capped by the processing limit.")
     analysis_complete: bool = Field(
@@ -87,8 +87,8 @@ class AgeDetectionResponse(BaseModel):
     )
     coverage: Literal["detected_faces_only"] = "detected_faces_only"
     inference_mode: Literal["face_only"] = "face_only"
-    reasons: list[AgeReason]
-    faces: list[AgeFace]
+    reasons: list[MinorScreeningReason]
+    faces: list[FaceScreeningResult]
     model_version: str
     policy_version: str
     policy_calibrated: Literal[False] = False

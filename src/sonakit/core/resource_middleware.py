@@ -14,6 +14,8 @@ from sonakit.core.config import get_settings
 from sonakit.core.errors import CapabilityError, ImageTooLargeError
 from sonakit.core.resources import IO_IDLE_SECONDS, get_scheduler
 
+MINOR_SCREENING_PATH = "/api/v1/image/minor/screen"
+
 
 class ResourceMiddleware:
     def __init__(self, app: ASGIApp) -> None:
@@ -51,7 +53,7 @@ class ResourceMiddleware:
             # ASGI chunks plus the assembled body can coexist briefly.
             spool = (
                 reserved
-                if media_type == "multipart/form-data" and path != "/api/v1/image/age/detect"
+                if media_type == "multipart/form-data" and path != MINOR_SCREENING_PATH
                 else 0
             )
             async with get_scheduler().stage(
@@ -108,7 +110,7 @@ class ResourceMiddleware:
 
     @staticmethod
     def _body_limit(path: str, media_type: str, maximum: int) -> int:
-        if path == "/api/v1/image/age/detect":
+        if path == MINOR_SCREENING_PATH:
             if media_type == "application/json":
                 return 4 * ((maximum + 2) // 3) + 4096
             return maximum + (64 * 1024 if media_type == "multipart/form-data" else 0)

@@ -13,7 +13,7 @@ RUN python /scripts/download_nudity_model.py --output /models/640m.onnx
 COPY scripts/download_age_models.py /scripts/download_age_models.py
 COPY vendor/mivolo-runtime/mivolo /vendor/mivolo-runtime/mivolo
 COPY vendor/mivolo-runtime/mivolo_v2 /vendor/mivolo-runtime/mivolo_v2
-COPY src/sonakit/capabilities/image_age/assets/manifest.json /models/age-manifest.json
+COPY src/sonakit/capabilities/image_minor_screening/assets/manifest.json /models/age-manifest.json
 RUN python /scripts/download_age_models.py --manifest /models/age-manifest.json --output /models/age
 
 FROM python:${PYTHON_VERSION}-slim AS builder
@@ -47,14 +47,14 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 COPY src ./src
 COPY --from=models /models/640m.onnx ./src/sonakit/capabilities/image_nudity/assets/640m.onnx
-COPY --from=models /models/age/ ./src/sonakit/capabilities/image_age/assets/
+COPY --from=models /models/age/ ./src/sonakit/capabilities/image_minor_screening/assets/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-editable --no-binary-package pillow
 
 # Verify that the installed application includes the default model for offline inference.
 RUN /app/.venv/bin/python -c "from importlib.resources import files; assert files('sonakit').joinpath('capabilities/image_nudity/assets/640m.onnx').is_file()"
-RUN --network=none /app/.venv/bin/python -c "from sonakit.capabilities.image_age.service import validate_runtime; validate_runtime()"
+RUN --network=none /app/.venv/bin/python -c "from sonakit.capabilities.image_minor_screening.service import validate_runtime; validate_runtime()"
 
 
 FROM python:${PYTHON_VERSION}-slim AS runtime
@@ -91,7 +91,7 @@ COPY --from=builder --chown=sonakit:sonakit /app/.venv /app/.venv
 USER sonakit
 
 # Validate native runtime dependencies and packaged weights in the final image too.
-RUN --network=none python -c "from pillow_heif import libheif_info; info = libheif_info(); assert info['libheif'] == '1.23.7' and 'libde265' in info['decoders']; from sonakit.capabilities.image_age.service import validate_runtime; validate_runtime()"
+RUN --network=none python -c "from pillow_heif import libheif_info; info = libheif_info(); assert info['libheif'] == '1.23.7' and 'libde265' in info['decoders']; from sonakit.capabilities.image_minor_screening.service import validate_runtime; validate_runtime()"
 
 EXPOSE 62793
 

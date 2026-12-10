@@ -254,9 +254,10 @@ docker run --rm -p 62793:62793 \
 
 上游仓库的 [`LICENSE`](https://github.com/notAI-tech/NudeNet/blob/v3/LICENSE) 和 `LICENSE.md` 为 AGPL-3.0 文本，但 [`setup.py`](https://github.com/notAI-tech/NudeNet/blob/v3/setup.py) 标注 MIT。对外提供服务或分发镜像前，需要确认上游代码与模型权重的适用许可；不能仅根据包元数据认定其为 MIT。
 
-## 图片年龄检测
+## 图片未成年人筛查
 
-`POST /api/v1/image/age/detect` 接收一张照片并返回 JSON。
+`POST /api/v1/image/minor/screen` 接收一张照片，并返回对检出人脸的未成年人筛查结果。
+能力发现标识为 `image_minor_screening`，OpenAPI 操作为 `screen_image_for_minors`。
 固定使用 **YuNet + 官方 MiVOLO v2**，在本机进行 CPU FP32 人脸推理。
 按文件实际内容识别 **JPEG、PNG、静态 WebP、静态 HEIC/HEIF**，可直接上传手机相册原图。
 HEIC/HEIF 支持本镜像的 libheif/HEVC 解码器能打开的单张主图。其它图片接口的输入和输出格式见各自契约。
@@ -276,7 +277,7 @@ URL 可指向任意符合网络边界的公网域名或公网 IP。下载使用�
 部署可通过出站网络策略进一步隔离内部路由。日志省略完整 URL、签名参数和图片字节。
 
 ```bash
-curl --fail-with-body -X POST http://localhost:62793/api/v1/image/age/detect \
+curl --fail-with-body -X POST http://localhost:62793/api/v1/image/minor/screen \
   -H 'X-Request-ID: 4bf92f35-77b3-4daa-b3ce-929d0e0e4736' \
   -F 'file=@source.HEIC'
 ```
@@ -433,10 +434,10 @@ Docker 镜像设置 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1` 和禁用 HF t
 YuNet 为 MIT；MiVOLO 仓库代码为 Apache-2.0；官方 HF v2 仓库/权重标注
 **CC-BY-NC-4.0**，商用需另获授权。当前开发选型不代表已获得商业授权，也未进行付费采购。
 保留作者归属和许可证，详见
-[`image_age/assets/README.md`](src/sonakit/capabilities/image_age/assets/README.md) 与
+[`image_minor_screening/assets/README.md`](src/sonakit/capabilities/image_minor_screening/assets/README.md) 与
 [`vendor/mivolo-runtime/README.md`](vendor/mivolo-runtime/README.md)。
 
-`uv run pytest tests/test_image_age.py tests/test_age_model_download.py` 包括契约/逻辑测试、
+`uv run pytest tests/test_image_minor_screening.py tests/test_age_model_download.py` 包括契约/逻辑测试、
 官方预处理数值验证、源码完整性与下载校验，以及真实模型的断网冒烟测试。
 未准备真实权重时，真实模型测试会明确跳过；发布前必须准备并确认该测试实际执行。
 NASA 公共领域示例仅验证检测和真实模型链路，不验证真实年龄或未成年人准确率。

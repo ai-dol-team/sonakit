@@ -10,18 +10,19 @@ from sonakit.core.openapi import IMAGE_ERROR_RESPONSES, ErrorResponse
 from sonakit.core.resources import get_scheduler, request_deadline, run_until_disconnect, run_work
 from sonakit.media.images import AGE_PHOTO_FORMATS, prepare_image
 
-from .models import AgeDetectionResponse
+from .models import MinorScreeningResponse
 from .remote import fetch_image, validate_url
-from .service import detect_image
+from .service import screen_image
 from .sources import RAW_MEDIA_TYPES, Base64Source, URLSource, read_source
 
 router = APIRouter()
 
 
 @router.post(
-    "/detect",
-    response_model=AgeDetectionResponse,
-    summary="Estimate minor risk in all detected faces using local models",
+    "/screen",
+    response_model=MinorScreeningResponse,
+    operation_id="screen_image_for_minors",
+    summary="Screen an image for possible minors",
     description=(
         "Upload a static JPEG, PNG, WebP or supported HEIC/HEIF primary photo. "
         "Send one multipart file, a binary body, or a JSON Base64/HTTPS source. "
@@ -106,7 +107,7 @@ router = APIRouter()
         },
     },
 )
-async def detect(request: Request) -> AgeDetectionResponse | Response:
+async def screen(request: Request) -> MinorScreeningResponse | Response:
     settings = get_settings()
     deadline = request_deadline(request)
     try:
@@ -115,7 +116,7 @@ async def detect(request: Request) -> AgeDetectionResponse | Response:
     except TimeoutError:
         raise CapabilityError("age_upload_timeout", "Image upload timed out.", 408) from None
 
-    async def process() -> AgeDetectionResponse:
+    async def process() -> MinorScreeningResponse:
         if isinstance(source, URLSource):
             url = validate_url(source.url)
             scheduler = get_scheduler()
@@ -138,17 +139,17 @@ async def detect(request: Request) -> AgeDetectionResponse | Response:
                 acquisition.finish_stage()
                 acquisition.reduce(memory=len(data), connections=0, fds=0)
                 acquisition.account_buffer(len(data))
-                return await _detect_source(request, data, deadline)
+                return await _screen_source(request, data, deadline)
         input_lease = request.scope.get("state", {}).get("resource_input_lease")
         if input_lease is not None:
             input_lease.reduce(memory=len(source), disk=0, fds=0)
             input_lease.account_buffer(len(source))
-        return await _detect_source(request, source, deadline)
+        return await _screen_source(request, source, deadline)
 
     return await run_until_disconnect(request, process)
 
 
-async def _detect_source(request: Request, data: bytes, deadline: float) -> AgeDetectionResponse:
+async def _screen_source(request: Request, data: bytes, deadline: float) -> MinorScreeningResponse:
     prepared = await run_work(
         request,
         partial(prepare_image, data, allowed=AGE_PHOTO_FORMATS),
@@ -162,8 +163,8 @@ async def _detect_source(request: Request, data: bytes, deadline: float) -> AgeD
         )
         return await run_work(
             request,
-            partial(detect_image, prepared, deadline=deadline),
-            kind="image_age",
+            partial(screen_image, prepared, deadline=deadline),
+            kind="image_minor_screening",
             memory=memory,
             deadline=deadline,
         )

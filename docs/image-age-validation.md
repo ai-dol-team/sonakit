@@ -178,7 +178,7 @@ Starlette/httpx 弃用提示，不影响功能。
 
 ## 重跑与证据
 
-完整命令见主 README 的“图片年龄检测 / 验证范围”。黑盒入口：
+完整命令见主 README 的“图片未成年人筛查 / 验证范围”。黑盒入口：
 
 - `scripts/test_age_docker.py`
 - `scripts/test_docker_regression.py`

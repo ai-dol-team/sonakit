@@ -13,7 +13,14 @@ from sonakit.core.config import get_settings
 from sonakit.core.errors import CapabilityError
 from sonakit.media.images import AGE_PHOTO_FORMATS, PreparedImage, decode_image, flatten_alpha
 
-from .models import DEFAULT_POLICY, AgeDetectionResponse, AgeFace, AgePolicy, AgeReason, AgeStatus
+from .models import (
+    DEFAULT_POLICY,
+    AgePolicy,
+    FaceScreeningResult,
+    MinorScreeningReason,
+    MinorScreeningResponse,
+    MinorScreeningStatus,
+)
 from .provider import ASSETS, MODEL_VERSION, FaceScan, LocalAgeProvider, quality_reasons
 
 _settings = get_settings()
@@ -44,20 +51,22 @@ def validate_runtime() -> None:
         ) from exc
 
 
-def classify(age: float, policy: AgePolicy = DEFAULT_POLICY) -> tuple[AgeStatus, AgeReason]:
+def classify(
+    age: float, policy: AgePolicy = DEFAULT_POLICY
+) -> tuple[MinorScreeningStatus, MinorScreeningReason]:
     # MiVOLO v2 regresses one age. It supplies no age probability or confidence interval.
     if not np.isfinite(age) or not 0 <= age <= 122:
         raise ValueError("Invalid MiVOLO v2 age estimate")
     if age < policy.minor_below:
-        return AgeStatus.MINOR_SUSPECTED, AgeReason.MINOR
+        return MinorScreeningStatus.MINOR_SUSPECTED, MinorScreeningReason.MINOR
     if age >= policy.adult_from:
-        return AgeStatus.NO_MINOR_DETECTED, AgeReason.ADULT
-    return AgeStatus.UNKNOWN, AgeReason.BORDERLINE
+        return MinorScreeningStatus.NO_MINOR_DETECTED, MinorScreeningReason.ADULT
+    return MinorScreeningStatus.UNKNOWN, MinorScreeningReason.BORDERLINE
 
 
-def detect_image(
+def screen_image(
     data: bytes | PreparedImage, *, policy: AgePolicy = DEFAULT_POLICY, deadline: float = math.inf
-) -> AgeDetectionResponse:
+) -> MinorScreeningResponse:
     started = monotonic()
     deadline = min(deadline, started + _settings.image_request_timeout_seconds)
     try:
@@ -93,7 +102,7 @@ def detect_image(
                 "age_unavailable", "Local age models are unavailable.", 503
             ) from None
     try:
-        scan = FaceScan([], [AgeReason.TIME_LIMIT])
+        scan = FaceScan([], [MinorScreeningReason.TIME_LIMIT])
         if provider is not None and rgb is not None and monotonic() < deadline:
             scan = provider.scan(
                 rgb,
@@ -103,7 +112,7 @@ def detect_image(
             )
         reasons = list(scan.reasons)
         if monotonic() >= deadline:
-            reasons.append(AgeReason.TIME_LIMIT)
+            reasons.append(MinorScreeningReason.TIME_LIMIT)
         faces = []
         for face in scan.faces:
             issues = (
@@ -111,23 +120,23 @@ def detect_image(
                 if rgb is not None and monotonic() < deadline
                 else []
             )
-            result = AgeFace(
+            result = FaceScreeningResult(
                 box=face.box,
                 detection_score=face.score,
-                status=AgeStatus.UNKNOWN,
+                status=MinorScreeningStatus.UNKNOWN,
                 reasons=issues,
             )
             if monotonic() >= deadline:
-                reasons.append(AgeReason.TIME_LIMIT)
-                result.reasons.append(AgeReason.TIME_LIMIT)
+                reasons.append(MinorScreeningReason.TIME_LIMIT)
+                result.reasons.append(MinorScreeningReason.TIME_LIMIT)
             elif not issues and provider is not None and rgb is not None:
                 age = provider.estimate(rgb, face)
                 if monotonic() >= deadline:
-                    reasons.append(AgeReason.TIME_LIMIT)
-                    result.reasons = [AgeReason.TIME_LIMIT]
+                    reasons.append(MinorScreeningReason.TIME_LIMIT)
+                    result.reasons = [MinorScreeningReason.TIME_LIMIT]
                 else:
                     status, reason = classify(age, policy)
-                    result = AgeFace(
+                    result = FaceScreeningResult(
                         box=face.box,
                         detection_score=face.score,
                         status=status,
@@ -139,14 +148,18 @@ def detect_image(
         raise CapabilityError("age_inference_failed", "Local age inference failed.", 503) from None
     complete = not reasons
     if not faces:
-        reasons.append(AgeReason.NO_FACE)
-    if any(face.status == AgeStatus.MINOR_SUSPECTED for face in faces):
-        status = AgeStatus.MINOR_SUSPECTED
-    elif not faces or not complete or any(face.status == AgeStatus.UNKNOWN for face in faces):
-        status = AgeStatus.UNKNOWN
+        reasons.append(MinorScreeningReason.NO_FACE)
+    if any(face.status == MinorScreeningStatus.MINOR_SUSPECTED for face in faces):
+        status = MinorScreeningStatus.MINOR_SUSPECTED
+    elif (
+        not faces
+        or not complete
+        or any(face.status == MinorScreeningStatus.UNKNOWN for face in faces)
+    ):
+        status = MinorScreeningStatus.UNKNOWN
     else:
-        status = AgeStatus.NO_MINOR_DETECTED
-    return AgeDetectionResponse(
+        status = MinorScreeningStatus.NO_MINOR_DETECTED
+    return MinorScreeningResponse(
         width=decoded.image.width,
         height=decoded.image.height,
         status=status,

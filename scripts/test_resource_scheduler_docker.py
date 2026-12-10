@@ -84,7 +84,7 @@ def overload(small):
 
         def request(_):
             barrier.wait(timeout=5)
-            return send(base, "/api/v1/image/age/detect", small, "image/jpeg")
+            return send(base, "/api/v1/image/minor/screen", small, "image/jpeg")
 
         with ThreadPoolExecutor(max_workers=parallel) as workers:
             results = list(workers.map(request, range(parallel)))
@@ -116,18 +116,18 @@ def execute(port, small, large):
     with server(SONAKIT_LOG_LEVEL="INFO") as base:
         address = base.split("://", 1)[1]
         slow = http.client.HTTPConnection(address, timeout=55)
-        slow.putrequest("POST", "/api/v1/image/age/detect")
+        slow.putrequest("POST", "/api/v1/image/minor/screen")
         slow.putheader("X-Request-ID", str(uuid4()))
         slow.putheader("Content-Type", "image/jpeg")
         slow.putheader("Content-Length", "2048")
         slow.endheaders(b"partial upload")
         try:
             jobs = [
-                ("age_small", "/api/v1/image/age/detect", small, "image/jpeg"),
-                ("age_large_heic", "/api/v1/image/age/detect", large, "image/heic"),
+                ("age_small", "/api/v1/image/minor/screen", small, "image/jpeg"),
+                ("age_large_heic", "/api/v1/image/minor/screen", large, "image/heic"),
                 (
                     "age_url",
-                    "/api/v1/image/age/detect",
+                    "/api/v1/image/minor/screen",
                     json.dumps(age_url).encode(),
                     "application/json",
                 ),

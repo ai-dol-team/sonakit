@@ -17,8 +17,8 @@ from PIL import Image
 from test_age_docker import encode, expect_error, post, server
 from test_age_photo_docker import begin_slow_upload, worker_high_water_kib
 
-from sonakit.capabilities.image_age.provider import detection_tiles
-from sonakit.capabilities.image_age.service import MAX_TILES
+from sonakit.capabilities.image_minor_screening.provider import detection_tiles
+from sonakit.capabilities.image_minor_screening.service import MAX_TILES
 
 Box = tuple[int, int, int, int]
 # Face rectangle annotated on the 512 × 512 NASA reference in display coordinates.

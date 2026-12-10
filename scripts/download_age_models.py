@@ -9,7 +9,9 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-ASSETS = Path(__file__).resolve().parents[1] / "src/sonakit/capabilities/image_age/assets"
+ASSETS = (
+    Path(__file__).resolve().parents[1] / "src/sonakit/capabilities/image_minor_screening/assets"
+)
 SOURCES = Path(__file__).resolve().parents[1] / "vendor/mivolo-runtime"
 
 

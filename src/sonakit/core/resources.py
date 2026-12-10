@@ -31,7 +31,7 @@ T = TypeVar("T")
 # Initial execution estimates are in seconds at the requested native parallelism.
 _COST = {
     "image_probe": (0.25, 0.01),
-    "image_age": (1.0, 0.35),
+    "image_minor_screening": (1.0, 0.35),
     "nudity_detect": (1.0, 0.15),
     "nudity_censor": (1.0, 0.18),
     "image_watermark": (1.0, 0.1),

@@ -18,11 +18,15 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from sonakit.capabilities.image_age.models import DEFAULT_POLICY, AgeDetectionResponse, AgePolicy
-from sonakit.capabilities.image_age.service import (
+from sonakit.capabilities.image_minor_screening.models import (
+    DEFAULT_POLICY,
+    AgePolicy,
+    MinorScreeningResponse,
+)
+from sonakit.capabilities.image_minor_screening.service import (
     MAX_FACES,
     MAX_TILES,
-    detect_image,
+    screen_image,
     validate_runtime,
 )
 from sonakit.core.config import get_settings
@@ -61,7 +65,7 @@ class Outcome:
     example: Example
     cluster: int
     elapsed_ms: float
-    result: AgeDetectionResponse | None = None
+    result: MinorScreeningResponse | None = None
     error: str | None = None
 
     @property
@@ -222,7 +226,7 @@ def rate(observations: Iterable[tuple[int, bool]]) -> dict[str, object]:
 
 
 def evaluate_example(
-    example: Example, cluster: int, run: Callable[[bytes], AgeDetectionResponse]
+    example: Example, cluster: int, run: Callable[[bytes], MinorScreeningResponse]
 ) -> Outcome:
     started = time.monotonic()
     try:
@@ -357,8 +361,8 @@ def main() -> None:
         selected = [row for row in examples if row.split == args.split]
         settings = get_settings()
 
-        def run(data: bytes) -> AgeDetectionResponse:
-            return detect_image(data, policy=policy)
+        def run(data: bytes) -> MinorScreeningResponse:
+            return screen_image(data, policy=policy)
 
         with contextlib.redirect_stdout(sys.stderr):
             validate_runtime()
