@@ -305,6 +305,9 @@ curl -X POST http://localhost:62793/api/v1/image/age/estimate \
 临时过载或模型不可用返回 503，内部推理失败返回 500，处理超时返回 504。
 单张图片超过人物处理上限返回 `422/age_estimation_limit_exceeded`。
 请求级失败通过统一错误响应表达，临时过载附带 `Retry-After`。
+年龄接口接受可选的 `X-Request-Timeout-Ms`，值为单个 1–9 位 ASCII 正整数，单位为毫秒。
+服务在上传准入时取调用方预算与本地图片请求上限的较小值，并将同一截止时间传递到推理阶段。
+省略该请求头时使用服务本地上限，字段不合法返回 `400 invalid_request_timeout`。
 
 ### 部署与离线评测
 

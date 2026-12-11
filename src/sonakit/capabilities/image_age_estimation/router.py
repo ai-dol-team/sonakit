@@ -220,6 +220,11 @@ async def _estimate_source(
             for index, estimate in zip(indices, batch, strict=True):
                 estimates[index] = estimate
             offset += len(indices)
-        return age_response(finish_age_analysis(image, estimates))
+        result = age_response(finish_age_analysis(image, estimates))
+        if monotonic() >= deadline:
+            raise CapabilityError(
+                "image_processing_timeout", "Image processing exceeded the request deadline.", 504
+            )
+        return result
     finally:
         prepared.close()

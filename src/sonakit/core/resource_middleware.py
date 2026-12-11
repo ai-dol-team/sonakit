@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import AsyncExitStack
 from time import monotonic
 
+import structlog
 from anyio import fail_after
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -18,6 +19,8 @@ from sonakit.core.request_body import (
     declared_body_length,
 )
 from sonakit.core.resources import IO_IDLE_SECONDS, get_scheduler
+
+logger = structlog.get_logger(__name__)
 
 AGE_ESTIMATION_PATH = "/api/v1/image/age/estimate"
 
@@ -35,19 +38,36 @@ class ResourceMiddleware:
 
         settings = get_settings()
         video = path == "/api/v1/video/thumbnail"
-        deadline = monotonic() + (
+        timeout_seconds = (
             settings.video_thumbnail_total_timeout_seconds
             if video
             else settings.image_request_timeout_seconds
         )
         state = scope.setdefault("state", {})
-        state["resource_deadline"] = deadline
         state["resource_response_leases"] = []
         request = Request(scope)
         media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         limit = self._body_limit(path, media_type, settings.max_upload_bytes)
         async with AsyncExitStack() as stack:
             try:
+                if path == AGE_ESTIMATION_PATH:
+                    values = request.headers.getlist("x-request-timeout-ms")
+                    if values:
+                        value = values[0]
+                        if (
+                            len(values) != 1
+                            or len(value) > 9
+                            or not value.isascii()
+                            or not value.isdecimal()
+                            or int(value) == 0
+                        ):
+                            raise CapabilityError(
+                                "invalid_request_timeout",
+                                "X-Request-Timeout-Ms must be a positive integer.",
+                            )
+                        timeout_seconds = min(timeout_seconds, int(value) / 1000)
+                deadline = monotonic() + timeout_seconds
+                state["resource_deadline"] = deadline
                 length = declared_body_length(request.headers.getlist("content-length"), limit)
                 reserved = length if length is not None else limit
                 # ASGI chunks plus the assembled body can coexist briefly.
@@ -67,6 +87,13 @@ class ResourceMiddleware:
                     )
                 )
             except CapabilityError as exc:
+                if path == AGE_ESTIMATION_PATH and exc.code == "resource_busy":
+                    logger.warning(
+                        "resource.ingress_rejected",
+                        path=path,
+                        code=exc.code,
+                        reason=exc.reason,
+                    )
                 response = capability_error_response(
                     exc, getattr(request.state, "request_id", None)
                 )

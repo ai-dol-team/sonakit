@@ -202,6 +202,37 @@ def test_admission_rejection_returns_reason_and_retry_header(client, photo, monk
     assert response.headers["Retry-After"] == "1"
 
 
+@pytest.mark.parametrize(
+    ("budget_ms", "expected_deadline"),
+    [(None, 102.0), ("250", 100.25), ("9000", 102.0)],
+)
+def test_caller_budget_caps_ingress_deadline(
+    client, photo, monkeypatch, budget_ms, expected_deadline
+):
+    class Scheduler:
+        def stage(self, kind, **kwargs):
+            assert kind == "upload"
+            assert kwargs["deadline"] == expected_deadline
+            raise busy_error("queue_full")
+
+    monkeypatch.setattr(get_settings(), "image_request_timeout_seconds", 2.0)
+    monkeypatch.setattr(resource_middleware, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(resource_middleware, "get_scheduler", Scheduler)
+    headers = {"Content-Type": "image/png"}
+    if budget_ms is not None:
+        headers["X-Request-Timeout-Ms"] = budget_ms
+    response = client.post(ENDPOINT, content=photo, headers=headers)
+    assert assert_error(response, 503, "resource_busy")["reason"] == "queue_full"
+
+
+@pytest.mark.parametrize("values", [["0"], ["-1"], ["1.5"], ["1000000000"], ["100", "200"]])
+def test_malformed_caller_budget_rejected_before_processing(client, photo, values):
+    headers = [("Content-Type", "image/png"), ("X-Request-ID", str(uuid4()))]
+    headers += [("X-Request-Timeout-Ms", value) for value in values]
+    response = client.post(ENDPOINT, content=photo, headers=headers)
+    assert_error(response, 400, "invalid_request_timeout")
+
+
 def test_processing_deadline_returns_error_without_estimation_results(client, photo, monkeypatch):
     class IncompleteBackend:
         def scan(self, rgb, **kwargs):
