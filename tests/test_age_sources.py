@@ -259,6 +259,20 @@ def test_invalid_source_does_not_echo_sensitive_payload(client):
     assert response.status_code == 400
 
 
+def test_truncated_jpeg_returns_a_decode_reason_without_running_the_model(client, monkeypatch):
+    output = BytesIO()
+    Image.new("RGB", (64, 64), "red").save(output, format="JPEG")
+
+    def unexpected_provider():
+        pytest.fail("Truncated input must be rejected before inference")
+
+    monkeypatch.setattr(service, "_get_provider", unexpected_provider)
+    response = client.post(
+        ENDPOINT, files={"file": ("photo.jpg", output.getvalue()[:-64], "image/jpeg")}
+    )
+    assert assert_error(response, 400, "invalid_image")["reason"] == "image_decode_failed"
+
+
 @pytest.mark.parametrize("value", ["AA===", "a b=", "data:image/png;base64,AAAA", "e30"])
 def test_invalid_base64(value):
     with pytest.raises(CapabilityError, match="standard padded Base64"):

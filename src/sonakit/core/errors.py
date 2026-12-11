@@ -38,8 +38,13 @@ def capability_error_response(exc: CapabilityError, request_id: str | None) -> J
 
 
 class InvalidImageError(CapabilityError):
-    def __init__(self, detail: str = "The uploaded image is invalid or corrupted.") -> None:
-        super().__init__("invalid_image", detail, 400)
+    def __init__(
+        self,
+        detail: str = "The uploaded image is invalid or corrupted.",
+        *,
+        reason: str | None = None,
+    ) -> None:
+        super().__init__("invalid_image", detail, 400, reason=reason)
 
 
 class ImageTooLargeError(CapabilityError):

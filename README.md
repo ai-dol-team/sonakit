@@ -303,6 +303,8 @@ curl -X POST http://localhost:62793/api/v1/image/age/estimate \
 
 非法输入返回 400/413/415/422，上传超时返回 408，远程获取失败返回 502，
 临时过载或模型不可用返回 503，内部推理失败返回 500，处理超时返回 504。
+图片头无法读取或像素解码失败时返回 `400 invalid_image`，在 `reason` 中分别标记
+`image_probe_failed` 或 `image_decode_failed`。截断 JPEG 仍严格拒绝。
 单张图片超过人物处理上限返回 `422/age_estimation_limit_exceeded`。
 请求级失败通过统一错误响应表达，临时过载附带 `Retry-After`。
 年龄接口接受可选的 `X-Request-Timeout-Ms`，值为单个 1–9 位 ASCII 正整数，单位为毫秒。

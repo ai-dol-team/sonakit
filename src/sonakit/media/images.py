@@ -89,7 +89,7 @@ def _validate_dimensions(size: tuple[int, int]) -> None:
 
 
 @contextmanager
-def _image_errors() -> Iterator[None]:
+def _image_errors(reason: str) -> Iterator[None]:
     try:
         yield
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
@@ -97,7 +97,7 @@ def _image_errors() -> Iterator[None]:
             "The image dimensions exceed the decoder limit. Resize the photo."
         ) from exc
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
-        raise InvalidImageError() from exc
+        raise InvalidImageError(reason=reason) from exc
 
 
 @dataclass(slots=True)
@@ -129,7 +129,7 @@ class PreparedImage:
         self.source = None
 
     def decode(self) -> DecodedImage:
-        with _image_errors():
+        with _image_errors("image_decode_failed"):
             source = self.source
             if isinstance(source, HeifImage):
                 oriented = decode_primary(source)
@@ -155,7 +155,7 @@ def prepare_image(data: bytes, *, allowed: frozenset[ImageFormat] = PHOTO_FORMAT
     ensure_upload_size(data)
     if not data:
         raise InvalidImageError("The uploaded file is empty.")
-    with _image_errors():
+    with _image_errors("image_probe_failed"):
         if is_heif(data):
             if ImageFormat.HEIF not in allowed:
                 raise _unsupported(allowed)
